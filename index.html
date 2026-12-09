@@ -5,6 +5,7 @@
   a pred sebou točiacu sa kocku.
     spúšť          pridá kocku do ruky – pustí sa a padá
     bočné tlačidlo chytí kocku, ktorej sa dotýkaš (svieti); pustíš = hodíš ju
+    A alebo X      polož ovládač na zem a stlač – tam bude podlaha (ak kocky padajú zle)
 
   Ako to funguje:
     three.js  – knižnica na 3D v prehliadači (scéna, kamera, kocky, svetlo)
@@ -28,7 +29,7 @@
   </script>
 </head>
 <body>
-<p>Otvor túto stránku v prehliadači v Queste a stlač tlačidlo dole.</p>
+<p>Otvor túto stránku v prehliadači v Queste a stlač tlačidlo dole. <small>(verzia 4)</small></p>
 <script type="module">
 import * as THREE from 'three';
 
@@ -39,6 +40,12 @@ const FRICTION = 4.0;        // ako rýchlo sa kocka na zemi zastaví
 const GRAB_REACH = 0.06;     // ako ďaleko od povrchu kocky ju ešte chytíš (m)
 const THROW_WINDOW = 0.08;   // z pohybu ruky za posledných 0,08 s sa vypočíta rýchlosť hodu
 const MAX_CUBES = 60;        // najstaršie kocky nad tento počet zmiznú
+const PAD_BOTTOM = 0.04;     // ovládač položený na zemi má stred asi 4 cm nad podlahou
+
+// Výška podlahy. Normálne 0 ('local-floor' = Quest pozná podlahu z nastavenia hranice).
+// Ak hlava na začiatku vyzerá byť nízko (Quest podlahu nepozná), odhadneme ju; tlačidlom A / X
+// sa dá nastaviť presne.
+let floorY = 0;
 
 // 1. renderer: alpha = priehľadné pozadie, aby bolo vidieť izbu za 3D vecami
 const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
@@ -50,7 +57,7 @@ document.body.appendChild(renderer.domElement);
 // tlačidlo „START AR“ – spustí sedenie 'immersive-ar' (passthrough) so skutočnou podlahou.
 // (Hotové ARButton z three.js nepoužívame: natvrdo zapína 'local', kde y = 0 je výška hlavy.)
 const button = document.createElement('button');
-button.textContent = 'START AR';
+button.textContent = 'START AR (v4)';
 button.style.cssText = 'position:absolute; bottom:20px; left:50%; transform:translateX(-50%);' +
                        'padding:16px 32px; font-size:20px; border-radius:8px;';
 document.body.appendChild(button);
@@ -99,7 +106,8 @@ function addCube(size, color, position, floating = false) {
 }
 
 // veľká oranžová kocka sa vznáša a točí, kým ju nechytíš – potom už padá ako ostatné
-addCube(0.2, 0xff8800, new THREE.Vector3(0, 1.4, -1), true);
+// (kam presne, sa určí v prvom snímku podľa polohy hlavy – placeStart)
+const orange = addCube(0.2, 0xff8800, new THREE.Vector3(0, 1.4, -1), true);
 
 // ------------------------------------------------------------ fyzika (raz za snímok)
 const up = new THREE.Vector3(0, 1, 0);
@@ -120,8 +128,8 @@ function physics(dt) {
     }
 
     // podlaha: kocku berieme ako guľu s polomerom half (jednoduché a stačí to)
-    if (m.position.y < c.half) {
-      m.position.y = c.half;
+    if (m.position.y < floorY + c.half) {
+      m.position.y = floorY + c.half;
       if (c.vel.y < 0) c.vel.y = -c.vel.y * BOUNCE;
       if (c.vel.y < 0.3) c.vel.y = 0;                // malé poskakovanie utlmí
       const slow = Math.exp(-FRICTION * dt);         // trenie na zemi
@@ -274,15 +282,46 @@ function highlight() {
   for (const c of cubes) c.mesh.material.emissive.setHex(near.has(c) || c.heldBy ? 0x333333 : 0x000000);
 }
 
+// Prvý snímok v AR: skontroluj podlahu a daj oranžovú kocku 1 m pred hlavu, do výšky očí.
+let started = false;
+function placeStart() {
+  const head = camera.position;                      // v AR = poloha hlavy
+  if (head.y < 0.9) floorY = head.y - 1.6;           // podlaha nie je známa: odhad pre stojaceho
+  const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+  fwd.y = 0;
+  if (fwd.lengthSq() < 1e-6) fwd.set(0, 0, -1);
+  fwd.normalize();
+  if (orange.floating) orange.mesh.position.copy(head).addScaledVector(fwd, 1.0);
+  started = true;
+}
+
+// A alebo X (tlačidlo 4 na ovládači Questu): podlaha = výška ovládača
+const wasPressed = [false, false];
+function floorButton() {
+  hands.forEach((hand, i) => {
+    const b = hand.gamepad && hand.gamepad.buttons[4];
+    const pressed = !!(b && b.pressed);
+    if (pressed && !wasPressed[i]) {
+      floorY = hand.controller.position.y - PAD_BOTTOM;
+      buzz(hand, 0.8, 120);
+    }
+    wasPressed[i] = pressed;
+  });
+}
+
 // ------------------------------------------------------------ slučka (každý snímok)
 const clock = new THREE.Clock();
 renderer.setAnimationLoop(() => {
   const dt = Math.min(clock.getDelta(), 0.05);
   const t = clock.elapsedTime;
+  if (renderer.xr.isPresenting) floorButton();
+  else started = false;
   for (const hand of hands) remember(hand, t);
   physics(dt);
   highlight();
   renderer.render(scene, camera);                    // pre obe oči to urobí three.js
+  // poloha hlavy je v kamere až po prvom vykreslení v AR
+  if (renderer.xr.isPresenting && !started && camera.position.lengthSq() > 0) placeStart();
 });
 
 window.addEventListener('resize', () => {
