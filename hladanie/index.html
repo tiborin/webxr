@@ -1,0 +1,789 @@
+<!DOCTYPE html>
+<!--
+  Hľadanie v izbe – WebXR hra v zmiešanej realite.
+  Hra schová svietiace drahokamy v tvojej skutočnej izbe: za gauč, pod stôl, na stôl, k stene.
+  Používa nábytok zo Space Setupu Questu a zakrývanie (hĺbkový senzor), takže drahokam za gaučom
+  naozaj nevidíš, kým sa tam nepozrieš.
+    dotyk          dotkni sa drahokamu ovládačom (alebo sa k nemu skloň hlavou) – zoberieš ho
+    spúšť (drž)    detektor: ovládač vibruje a pípa, čím si bližšie, tým rýchlejšie a vyššie
+    Y              menu (Pokračovať / Nová hra / Počet / Zakrývanie / Izba / Koniec)
+  Nápoveda (počet, čas) je na ľavej ruke.
+
+  Ako to funguje:
+    izba      – frame.detectedPlanes (podlaha, stoly) a frame.detectedMeshes (nábytok ako krabice);
+                krabica každého kusu nábytku sa prepočíta do sveta (stred, dve vodorovné osi, spodok, vrch)
+    skrýše    – okolo každej krabice sa vyrobia kandidáti (za, pri, pod stolom, na vrchu, pri stene),
+                tie mimo podlahy izby alebo v nábytku sa zahodia, z ostatných sa náhodne vyberie
+                (skrýše na odvrátenej strane nábytku majú väčšiu šancu)
+    zakrývanie – three.js samo nakreslí hĺbku skutočných vecí pred scénou (ako v Kockách)
+-->
+<html lang="sk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hľadanie v izbe – WebXR</title>
+  <style>body { margin: 0; background: #222; color: #eee; font-family: sans-serif; }
+         p { padding: 1em; }</style>
+  <script type="importmap">
+    { "imports": {
+        "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/" } }
+  </script>
+</head>
+<body>
+<p><a href="../" style="color:#9cf">← späť na zoznam</a></p>
+<p>Hľadanie v izbe: nájdi drahokamy schované v tvojej izbe. Otvor v prehliadači v Queste a stlač tlačidlo dole.
+   <small>(verzia 1)</small></p>
+<script type="module">
+import * as THREE from 'three';
+
+// ------------------------------------------------------------ nastavenia
+const VERSION = 'v1';
+const COUNTS = [5, 8, 12];   // koľko drahokamov schovať (menu Počet)
+const GEM_R = 0.05;          // polomer drahokamu (m)
+const TOUCH = 0.14;          // ovládač bližšie ako toto k drahokamu = zobral si ho
+const HEAD_TOUCH = 0.25;     // to isté pre hlavu (keď sa skloníš)
+const MIN_APART = 0.6;       // drahokamy aspoň takto ďaleko od seba
+const MIN_FROM_START = 1.0;  // a aspoň takto ďaleko od miesta, kde stojíš na začiatku
+const ROOM_WAIT = 1.5;       // po štarte počkaj, kým Quest pošle izbu (s)
+const NEAR_ROOM = 0.4;       // nábytok do 40 cm od okraja podlahy patrí k izbe
+const NO_ROOM_RADIUS = 2.0;  // bez Space Setupu: schovaj do kruhu okolo teba
+const GEM_COLORS = [0xff3355, 0xffaa00, 0xffee33, 0x33ee66, 0x33ccff, 0x6677ff, 0xcc55ff, 0xff66cc];
+
+// ------------------------------------------------------------ renderer, tlačidlo, scéna
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');   // y = 0 je skutočná podlaha
+document.body.appendChild(renderer.domElement);
+
+let audio = null;            // zvuky (Web Audio) – smú sa zapnúť až po stlačení tlačidla
+const button = document.createElement('button');
+button.textContent = `START AR (${VERSION})`;
+button.style.cssText = 'position:absolute; bottom:20px; left:50%; transform:translateX(-50%);' +
+                       'padding:16px 32px; font-size:20px; border-radius:8px;';
+document.body.appendChild(button);
+button.onclick = async () => {
+  const current = renderer.xr.getSession();
+  if (current) { current.end(); return; }
+  audio = audio || new AudioContext();
+  audio.resume();
+  const base = { requiredFeatures: ['local-floor'], optionalFeatures: ['plane-detection', 'mesh-detection'] };
+  const depth = { ...base, optionalFeatures: [...base.optionalFeatures, 'depth-sensing'],
+                  depthSensing: { usagePreference: ['gpu-optimized'],
+                                  dataFormatPreference: ['luminance-alpha', 'float32'] } };
+  try {
+    let session;
+    try { session = await navigator.xr.requestSession('immersive-ar', depth); }
+    catch (e) { session = await navigator.xr.requestSession('immersive-ar', base); }   // bez hĺbky
+    await renderer.xr.setSession(session);
+    button.textContent = 'STOP AR';
+    session.addEventListener('end', () => { button.textContent = `START AR (${VERSION})`; });
+  } catch (e) {
+    button.textContent = 'AR nejde: ' + e.message;
+  }
+};
+if (!navigator.xr) button.textContent = 'Tento prehliadač nevie WebXR (HTTPS?)';
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.01, 20);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x444466, 2.0));
+const sun = new THREE.DirectionalLight(0xffffff, 1.5);
+sun.position.set(1, 3, 2);
+scene.add(sun);
+
+// ------------------------------------------------------------ zvuky (vyrobené, žiadne súbory)
+function tone(freq, dur, vol = 0.2, type = 'sine', delay = 0) {
+  if (!audio) return;
+  const t0 = audio.currentTime + delay;
+  const o = audio.createOscillator(), g = audio.createGain();
+  o.type = type;
+  o.frequency.value = freq;
+  g.gain.setValueAtTime(0.0001, t0);
+  g.gain.exponentialRampToValueAtTime(vol, t0 + 0.01);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  o.connect(g).connect(audio.destination);
+  o.start(t0);
+  o.stop(t0 + dur + 0.05);
+}
+const chime = n => [0, 4, 7, 12].forEach((s, i) =>                 // nájdený drahokam
+  tone(523 * 2 ** ((s + n) / 12), 0.35, 0.18, 'triangle', i * 0.07));
+const fanfare = () => [0, 4, 7, 12, 7, 12, 16, 19].forEach((s, i) =>   // všetky nájdené
+  tone(392 * 2 ** (s / 12), 0.4, 0.2, 'triangle', i * 0.12));
+const hello = () => [7, 4, 0].forEach((s, i) => tone(660 * 2 ** (s / 12), 0.25, 0.12, 'sine', i * 0.1));
+
+// ------------------------------------------------------------ panely (canvas -> textúra)
+function makePanel(width, height, pxWidth, draw) {
+  const canvas = document.createElement('canvas');
+  canvas.width = pxWidth;
+  canvas.height = Math.round(pxWidth * height / width);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(width, height),
+                              new THREE.MeshBasicMaterial({ map: texture, transparent: true, depthTest: false }));
+  mesh.renderOrder = 10;                             // navrchu – zakrývanie ich neschová
+  const panel = { mesh, canvas, key: null,
+    refresh(key) {
+      if (key === panel.key) return;
+      panel.key = key;
+      draw(canvas.getContext('2d'), canvas.width, canvas.height);
+      texture.needsUpdate = true;
+    } };
+  return panel;
+}
+
+function roundRect(g, x, y, w, h, r, fill) {
+  g.fillStyle = fill;
+  g.beginPath();
+  g.roundRect(x, y, w, h, r);
+  g.fill();
+}
+
+const clockText = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+const bestKey = n => `hladanie-best-${n}`;
+const bestOf = n => Number(localStorage.getItem(bestKey(n))) || 0;
+
+// ------------------------------------------------------------ stav hry
+// state: 'wait' = čakáme na izbu, 'play' = hľadá sa, 'won' = všetko nájdené
+const game = { count: 8, gems: [], found: 0, time: 0, state: 'wait', start: new THREE.Vector3(),
+               newBest: false };
+
+// nápoveda na ľavej ruke
+const help = makePanel(0.16, 0.11, 512, (g, w, h) => {
+  g.clearRect(0, 0, w, h);
+  roundRect(g, 0, 0, w, h, 24, 'rgba(20, 30, 50, 0.85)');
+  g.fillStyle = '#fff';
+  g.font = 'bold 34px sans-serif';
+  const head = game.state === 'wait' ? 'Hľadám tvoju izbu…'
+             : `Nájdené ${game.found} / ${game.gems.length} · ${clockText(game.time)}`;
+  g.fillText(head, 24, 50);
+  g.font = '28px sans-serif';
+  const best = bestOf(game.count);
+  const lines = ['Dotkni sa drahokamu – zober ho', 'Drž spúšť – detektor (pípa)', 'Y – menu',
+                 best ? `Najlepší čas (${game.count}): ${clockText(best)}` : `Najlepší čas (${game.count}): –`];
+  lines.forEach((t, i) => g.fillText(t, 24, 100 + i * 48));
+  g.fillStyle = '#9cf';
+  g.font = '24px sans-serif';
+  g.fillText(`Nábytok v izbe: ${furnitureCount} · zakrývanie: ${occlusionText()}`, 24, h - 14);
+});
+help.mesh.position.set(0, 0.07, 0.06);
+help.mesh.rotation.x = -Math.PI / 4;
+
+// hlásenie pred tebou (začiatok, kde bol drahokam, výhra)
+const msg = { lines: [], until: 0, color: '#fff' };
+msg.panel = makePanel(0.6, 0.24, 768, (g, w, h) => {
+  g.clearRect(0, 0, w, h);
+  roundRect(g, 0, 0, w, h, 30, 'rgba(20, 30, 50, 0.85)');
+  g.fillStyle = msg.color;
+  g.textAlign = 'center';
+  msg.lines.forEach((t, i) => {
+    g.font = i === 0 ? 'bold 54px sans-serif' : '40px sans-serif';
+    g.fillText(t, w / 2, 80 + i * 70);
+  });
+  g.textAlign = 'left';
+});
+msg.panel.mesh.visible = false;
+scene.add(msg.panel.mesh);
+
+function say(lines, seconds, color = '#fff', distance = 1.0) {
+  msg.lines = lines;
+  msg.color = color;
+  msg.until = clock.elapsedTime + seconds;
+  msg.panel.refresh(lines.join('|') + color);
+  inFront(msg.panel.mesh, distance, -0.1);
+  msg.panel.mesh.visible = true;
+}
+
+// postaví vec pred hlavu, natočenú k tebe
+function inFront(obj, distance, dy) {
+  const head = camera.position;
+  const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+  fwd.y = 0;
+  if (fwd.lengthSq() < 1e-6) fwd.set(0, 0, -1);
+  fwd.normalize();
+  obj.position.copy(head).addScaledVector(fwd, distance);
+  obj.position.y += dy;
+  obj.lookAt(head.x, obj.position.y, head.z);
+}
+
+// ------------------------------------------------------------ izba zo Space Setupu
+// Z každej roviny a siete si pamätáme len to, čo treba: druh, maticu (poloha od Questu),
+// obrys (roviny) alebo krabicu v ich vlastnom priestore (siete).
+const room = { planes: new Map(), meshes: new Map(), here: null, show: false };
+let furnitureCount = 0;
+let floorY = 0;
+const SKIP = new Set(['wall', 'floor', 'ceiling', 'door frame', 'window frame', 'wall art',
+                      'invisible wall face', 'global mesh']);
+const norm = label => (label || 'other').toLowerCase().replace(/_/g, ' ');
+
+function buildPlane(plane) {
+  return { label: norm(plane.semanticLabel || (plane.orientation === 'vertical' ? 'wall' : 'other')),
+           horizontal: plane.orientation === 'horizontal', time: plane.lastChangedTime,
+           matrix: new THREE.Matrix4(),
+           localPoly: plane.polygon.map(p => new THREE.Vector3(p.x, 0, p.z)) };
+}
+
+function buildMesh(mesh) {
+  const v = mesh.vertices;
+  const min = new THREE.Vector3(Infinity, Infinity, Infinity), max = min.clone().negate();
+  for (let i = 0; i < v.length; i += 3) {
+    min.min(new THREE.Vector3(v[i], v[i + 1], v[i + 2]));
+    max.max(new THREE.Vector3(v[i], v[i + 1], v[i + 2]));
+  }
+  const label = norm(mesh.semanticLabel);
+  return { label, isRoom: /global/.test(label) || v.length / 3 > 1000, time: mesh.lastChangedTime,
+           matrix: new THREE.Matrix4(), min, max };
+}
+
+function sync(found, store, build, spaceOf, frame, ref) {
+  if (!found) return;
+  for (const thing of [...store.keys()]) if (!found.has(thing)) store.delete(thing);
+  for (const thing of found) {
+    let item = store.get(thing);
+    if (!item || item.time !== thing.lastChangedTime) { item = build(thing); store.set(thing, item); }
+    const pose = frame.getPose(spaceOf(thing), ref);
+    if (pose) item.matrix.fromArray(pose.transform.matrix);
+  }
+}
+
+const worldPoly = item => item.localPoly.map(p => p.clone().applyMatrix4(item.matrix));
+
+function insidePoly(x, z, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[i], b = poly[j];
+    if ((a.z > z) !== (b.z > z) && x < (b.x - a.x) * (z - a.z) / (b.z - a.z) + a.x) inside = !inside;
+  }
+  return inside;
+}
+
+function distToPoly(x, z, poly) {
+  let best = Infinity;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[j], b = poly[i];
+    const dx = b.x - a.x, dz = b.z - a.z;
+    const t = Math.max(0, Math.min(1, ((x - a.x) * dx + (z - a.z) * dz) / (dx * dx + dz * dz || 1)));
+    best = Math.min(best, Math.hypot(x - (a.x + t * dx), z - (a.z + t * dz)));
+  }
+  return best;
+}
+
+function updateRoom(frame) {
+  const ref = renderer.xr.getReferenceSpace();
+  sync(frame.detectedPlanes, room.planes, buildPlane, p => p.planeSpace, frame, ref);
+  sync(frame.detectedMeshes, room.meshes, buildMesh, m => m.meshSpace, frame, ref);
+  // izba, v ktorej stojíš = podlaha pod hlavou (keď vyjdeš von, ostane posledná)
+  const h = camera.position;
+  if (room.here && ![...room.planes.values()].includes(room.here)) room.here = null;
+  for (const item of room.planes.values()) {
+    if (item.label !== 'floor') continue;
+    item.poly = worldPoly(item);
+    if (insidePoly(h.x, h.z, item.poly)) room.here = item;
+  }
+  floorY = room.here ? room.here.poly[0].y : 0;
+}
+
+const floorPoly = () => room.here && room.here.poly;
+function inRoom(x, z) {
+  const poly = floorPoly();
+  return !poly || insidePoly(x, z, poly) || distToPoly(x, z, poly) < NEAR_ROOM;
+}
+
+// je bod na podlahe izby, aspoň `margin` od steny?
+function onFloor(x, z, margin) {
+  const poly = floorPoly();
+  if (!poly) return Math.hypot(x - game.start.x, z - game.start.z) < NO_ROOM_RADIUS;
+  return insidePoly(x, z, poly) && distToPoly(x, z, poly) >= margin;
+}
+
+// Nábytok ako krabica vo svete: stred c, dve vodorovné osi ua/ub s polovičnými dĺžkami ha/hb,
+// spodok a vrch (y). Siete = krabica okolo vrcholov; vodorovné roviny (stôl bez siete) = doska
+// od podlahy po svoju výšku.
+function furnitureBoxes() {
+  const boxes = [];
+  const col = (m, i) => new THREE.Vector3().setFromMatrixColumn(m, i);
+  for (const it of room.meshes.values()) {
+    if (it.isRoom || SKIP.has(it.label)) continue;
+    const c = it.min.clone().add(it.max).multiplyScalar(0.5).applyMatrix4(it.matrix);
+    const half = it.max.clone().sub(it.min).multiplyScalar(0.5);
+    const axes = [0, 1, 2].map(i => {
+      const d = col(it.matrix, i);
+      const len = half.getComponent(i) * d.length();
+      return { d: d.normalize(), len };
+    });
+    const up = axes.reduce((a, b) => (Math.abs(b.d.y) > Math.abs(a.d.y) ? b : a));
+    const [a, b] = axes.filter(x => x !== up);
+    const flat = x => x.d.clone().setY(0).normalize();
+    const hy = up.len * Math.abs(up.d.y);
+    boxes.push({ c, ua: flat(a), ub: flat(b), ha: a.len, hb: b.len,
+                 bottom: c.y - hy, top: c.y + hy, label: it.label });
+  }
+  for (const it of room.planes.values()) {
+    if (!it.horizontal || SKIP.has(it.label)) continue;
+    const poly = it.localPoly;
+    const xs = poly.map(p => p.x), zs = poly.map(p => p.z);
+    const lx = (Math.min(...xs) + Math.max(...xs)) / 2, lz = (Math.min(...zs) + Math.max(...zs)) / 2;
+    const c = new THREE.Vector3(lx, 0, lz).applyMatrix4(it.matrix);
+    if (c.y - floorY < 0.15) continue;               // koberec a podobne
+    const ex = col(it.matrix, 0), ez = col(it.matrix, 2);
+    boxes.push({ c, ua: ex.clone().setY(0).normalize(), ub: ez.clone().setY(0).normalize(),
+                 ha: (Math.max(...xs) - Math.min(...xs)) / 2 * ex.length(),
+                 hb: (Math.max(...zs) - Math.min(...zs)) / 2 * ez.length(),
+                 bottom: floorY, top: c.y, label: it.label });
+  }
+  return boxes.filter(b => inRoom(b.c.x, b.c.z));
+}
+
+function insideBox(p, b, pad) {
+  const d = p.clone().sub(b.c);
+  return Math.abs(d.dot(b.ua)) < b.ha + pad && Math.abs(d.dot(b.ub)) < b.hb + pad &&
+         p.y > b.bottom - pad && p.y < b.top + pad;
+}
+
+// ------------------------------------------------------------ skrýše
+// ako sa povie, kde drahokam bol: „za gaučom“, „pod stolom“, „na posteli“…
+const INSTR = { table: 'stolom', desk: 'stolom', couch: 'gaučom', bed: 'posteľou', storage: 'skrinkou',
+  shelf: 'policou', lamp: 'lampou', plant: 'kvetinou', screen: 'televízorom', other: 'nábytkom' };
+const LOC = { table: 'stole', desk: 'stole', couch: 'gauči', bed: 'posteli', storage: 'skrinke',
+  shelf: 'polici', lamp: 'lampe', plant: 'kvetine', screen: 'televízore', other: 'nábytku' };
+const instr = l => INSTR[l] || INSTR.other;
+const loc = l => LOC[l] || LOC.other;
+
+function planHiding(n) {
+  const boxes = furnitureBoxes();
+  const start = game.start;
+  const lowY = floorY + GEM_R + 0.02;
+  const cands = [];
+  const rnd = () => Math.random() * 2 - 1;
+  for (const b of boxes) {
+    // za / pri: kúsok od každej zo štyroch strán, na zemi
+    for (const [u, h, v, hv] of [[b.ua, b.ha, b.ub, b.hb], [b.ub, b.hb, b.ua, b.ha]]) {
+      for (const s of [1, -1]) {
+        const out = u.clone().multiplyScalar(s);
+        const p = b.c.clone().addScaledVector(out, h + 0.12 + GEM_R).addScaledVector(v, rnd() * hv * 0.7);
+        p.y = lowY;
+        const away = out.dot(b.c.clone().sub(start).setY(0)) > 0;    // strana odvrátená od teba
+        cands.push({ p, w: away ? 4 : 1.5, where: away ? `za ${instr(b.label)}` : `pri ${loc(b.label)}` });
+      }
+    }
+    // pod stolom
+    const height = b.top - floorY;
+    if ((b.label === 'table' || b.label === 'desk') && height > 0.4 && Math.min(b.ha, b.hb) > 0.2) {
+      const p = b.c.clone().addScaledVector(b.ua, rnd() * b.ha * 0.5).addScaledVector(b.ub, rnd() * b.hb * 0.5);
+      p.y = lowY;
+      cands.push({ p, w: 3, where: `pod ${instr(b.label)}`, under: b });
+    }
+    // navrchu (nie príliš vysoko)
+    if (height < 1.6) {
+      const p = b.c.clone().addScaledVector(b.ua, rnd() * b.ha * 0.6).addScaledVector(b.ub, rnd() * b.hb * 0.6);
+      p.y = b.top + GEM_R + 0.01;
+      cands.push({ p, w: 1, where: `na ${loc(b.label)}`, top: true });
+    }
+  }
+  // pri stene a kdekoľvek na zemi
+  for (let i = 0; i < 60; i++) {
+    const p = randomFloorPoint();
+    if (!p) break;
+    const poly = floorPoly();
+    const atWall = poly && distToPoly(p.x, p.z, poly) < 0.4;
+    cands.push({ p, w: atWall ? 0.8 : 0.3, where: atWall ? 'pri stene' : 'na zemi' });
+  }
+  // zahoď zlé: mimo podlahy, v nábytku, príliš blízko začiatku
+  const ok = cands.filter(c => {
+    if (!onFloor(c.p.x, c.p.z, 0.1)) return false;
+    if (Math.hypot(c.p.x - start.x, c.p.z - start.z) < MIN_FROM_START) return false;
+    return boxes.every(b => b === c.under || !insideBox(c.p, b, GEM_R));
+  });
+  // náhodne podľa váhy, nie príliš blízko seba (keď nestačí, povolíme bližšie)
+  const chosen = [];
+  for (const apart of [MIN_APART, 0.3, 0]) {
+    const pool = ok.filter(c => !chosen.includes(c));
+    while (chosen.length < n && pool.length) {
+      let r = Math.random() * pool.reduce((s, c) => s + c.w, 0), i = 0;
+      while (r > pool[i].w && i < pool.length - 1) { r -= pool[i].w; i++; }
+      const c = pool.splice(i, 1)[0];
+      if (chosen.every(o => o.p.distanceTo(c.p) >= apart)) chosen.push(c);
+    }
+  }
+  return chosen;
+}
+
+function randomFloorPoint() {
+  const poly = floorPoly();
+  for (let i = 0; i < 40; i++) {
+    let x, z;
+    if (poly) {
+      const xs = poly.map(p => p.x), zs = poly.map(p => p.z);
+      x = Math.min(...xs) + Math.random() * (Math.max(...xs) - Math.min(...xs));
+      z = Math.min(...zs) + Math.random() * (Math.max(...zs) - Math.min(...zs));
+    } else {
+      const a = Math.random() * Math.PI * 2, r = Math.sqrt(Math.random()) * NO_ROOM_RADIUS;
+      x = game.start.x + Math.cos(a) * r;
+      z = game.start.z + Math.sin(a) * r;
+    }
+    if (onFloor(x, z, 0.1)) return new THREE.Vector3(x, floorY + GEM_R + 0.02, z);
+  }
+  return null;
+}
+
+// ------------------------------------------------------------ drahokamy
+const glowTexture = (() => {
+  const c = document.createElement('canvas');
+  c.width = c.height = 64;
+  const g = c.getContext('2d');
+  const grad = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  grad.addColorStop(0, 'rgba(255,255,255,1)');
+  grad.addColorStop(0.3, 'rgba(255,255,255,0.5)');
+  grad.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 64, 64);
+  return new THREE.CanvasTexture(c);
+})();
+const gemGeometry = new THREE.OctahedronGeometry(GEM_R);
+
+function addGem(spot, i) {
+  const color = GEM_COLORS[i % GEM_COLORS.length];
+  const group = new THREE.Group();
+  const mesh = new THREE.Mesh(gemGeometry, new THREE.MeshStandardMaterial({
+    color, emissive: color, emissiveIntensity: 0.6, metalness: 0.2, roughness: 0.25, flatShading: true }));
+  mesh.scale.y = 1.4;
+  const glow = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTexture, color, transparent: true,
+    blending: THREE.AdditiveBlending, depthWrite: false }));
+  glow.scale.setScalar(GEM_R * 5);
+  group.add(mesh, glow);
+  group.position.copy(spot.p);
+  scene.add(group);
+  game.gems.push({ group, mesh, glow, base: spot.p.y, phase: Math.random() * 6, where: spot.where,
+                   color, found: false });
+}
+
+function clearGems() {
+  for (const g of game.gems) scene.remove(g.group);
+  game.gems = [];
+}
+
+function newGame() {
+  clearGems();
+  game.start.copy(camera.position);
+  planHiding(game.count).forEach(addGem);
+  game.found = 0;
+  game.time = 0;
+  game.newBest = false;
+  game.state = 'play';
+  say([`Schoval som ${game.gems.length} drahokamov.`, 'Nájdi ich všetky!'], 5);
+  hello();
+}
+
+function collect(gem, hand) {
+  gem.found = true;
+  scene.remove(gem.group);
+  game.found++;
+  burst(gem.group.position, gem.color, 30, 1.2);
+  chime(game.found);
+  if (hand) buzz(hand, 1.0, 120);
+  const left = game.gems.length - game.found;
+  if (left === 0) { win(); return; }
+  say([`Bol ${gem.where}!`, `Ešte ${left}`], 2.5, '#' + gem.color.toString(16).padStart(6, '0'), 0.9);
+}
+
+function win() {
+  game.state = 'won';
+  const best = bestOf(game.count);
+  game.newBest = !best || game.time < best;
+  if (game.newBest) localStorage.setItem(bestKey(game.count), String(game.time));
+  say(['Hurá! Našiel si všetky!', `Čas ${clockText(game.time)}${game.newBest ? ' – nový rekord!' : ''}`,
+       'Y → Nová hra'], Infinity, '#ffe066', 1.2);
+  fanfare();
+  for (let i = 0; i < 5; i++) setTimeout(() => {
+    const p = msg.panel.mesh.position.clone().add(new THREE.Vector3(Math.random() - 0.5, 0.3, Math.random() - 0.5));
+    burst(p, GEM_COLORS[i], 60, 2.0);
+  }, i * 250);
+}
+
+// iskry: body, ktoré vyletia a padajú
+const bursts = [];
+function burst(pos, color, n, speed) {
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+  const points = new THREE.Points(geo, new THREE.PointsMaterial({ color, size: 0.02, transparent: true,
+                                                                  blending: THREE.AdditiveBlending, depthWrite: false }));
+  points.position.copy(pos);
+  const vel = Array.from({ length: n }, () =>
+    new THREE.Vector3(Math.random() - 0.5, Math.random() * 0.8 + 0.2, Math.random() - 0.5).normalize()
+      .multiplyScalar(speed * (0.4 + Math.random() * 0.6)));
+  scene.add(points);
+  bursts.push({ points, vel, age: 0 });
+}
+
+function updateBursts(dt) {
+  for (const b of [...bursts]) {
+    b.age += dt;
+    const a = b.points.geometry.attributes.position;
+    b.vel.forEach((v, i) => {
+      v.y -= 3 * dt;
+      a.setXYZ(i, a.getX(i) + v.x * dt, a.getY(i) + v.y * dt, a.getZ(i) + v.z * dt);
+    });
+    a.needsUpdate = true;
+    b.points.material.opacity = Math.max(0, 1 - b.age / 1.5);
+    if (b.age > 1.5) { scene.remove(b.points); bursts.splice(bursts.indexOf(b), 1); }
+  }
+}
+
+function updateGems(t) {
+  for (const g of game.gems) {
+    if (g.found) continue;
+    g.mesh.rotation.y = t * 1.5 + g.phase;
+    g.group.position.y = g.base + 0.015 * (1 + Math.sin(t * 2 + g.phase));
+    g.glow.scale.setScalar(GEM_R * (4.5 + Math.sin(t * 3 + g.phase)));
+  }
+}
+
+function nearestGem(p) {
+  let best = null, bestD = Infinity;
+  for (const g of game.gems) {
+    if (g.found) continue;
+    const d = g.group.position.distanceTo(p);
+    if (d < bestD) { bestD = d; best = g; }
+  }
+  return { gem: best, d: bestD };
+}
+
+// dotyk ovládačom alebo hlavou
+function checkTouch() {
+  for (const hand of hands) {
+    if (!hand.gamepad) continue;
+    const { gem, d } = nearestGem(hand.controller.position);
+    if (gem && d < TOUCH) collect(gem, hand);
+  }
+  const { gem, d } = nearestGem(camera.position);
+  if (gem && d < HEAD_TOUCH) collect(gem, null);
+}
+
+// detektor: kým držíš spúšť, pípa a vibruje – čím bližšie, tým rýchlejšie a vyššie
+function detector(t) {
+  for (const hand of hands) {
+    if (!hand.detecting) continue;
+    const { gem, d } = nearestGem(hand.controller.position);
+    if (!gem) continue;
+    const close = 1 - Math.min(d, 4) / 4;            // 1 = pri ňom, 0 = 4 m a ďalej
+    const every = 0.07 + Math.min(d, 4) * 0.18;
+    if (t - hand.lastBeep >= every) {
+      hand.lastBeep = t;
+      buzz(hand, 0.2 + 0.8 * close, 25);
+      tone(350 + 900 * close, 0.06, 0.08, 'square');
+    }
+  }
+}
+
+// ------------------------------------------------------------ ovládače
+const hands = [];
+for (const i of [0, 1]) {
+  const controller = renderer.xr.getController(i);
+  const grip = renderer.xr.getControllerGrip(i);
+  const hand = { controller, grip, gamepad: null, side: '', detecting: false, lastBeep: 0 };
+  hands.push(hand);
+  controller.addEventListener('connected', e => {
+    hand.gamepad = e.data.gamepad;
+    hand.side = e.data.handedness;
+    if (hand.side === 'left') grip.add(help.mesh);
+  });
+  controller.addEventListener('disconnected', () => { hand.gamepad = null; hand.detecting = false; });
+  hand.laser = new THREE.Line(
+    new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, -3)]),
+    new THREE.LineBasicMaterial({ color: 0x66ccff }));
+  hand.laser.visible = false;
+  controller.add(hand.laser);
+  // malý svietiaci hrot na ovládači – ním sa dotýkaš drahokamov
+  const tip = new THREE.Mesh(new THREE.SphereGeometry(0.012, 12, 8),
+                             new THREE.MeshBasicMaterial({ color: 0xffffff }));
+  controller.add(tip);
+  controller.addEventListener('selectstart', () => {
+    if (menu.open) { menuClick(hand); return; }
+    hand.detecting = true;
+    hand.lastBeep = 0;
+  });
+  controller.addEventListener('selectend', () => { hand.detecting = false; });
+  scene.add(controller);
+  scene.add(grip);
+}
+
+function buzz(hand, strength, ms) {
+  const act = hand.gamepad && hand.gamepad.hapticActuators && hand.gamepad.hapticActuators[0];
+  if (act && act.pulse) act.pulse(strength, ms);
+}
+
+// ------------------------------------------------------------ menu (Y)
+const MENU_ITEMS = [['Pokračovať', 'resume'], ['Nová hra', 'new'], ['Počet: …', 'count'],
+                    ['Zakrývanie: …', 'occlusion'], ['Izba: …', 'room'], ['Koniec', 'quit']];
+const menuLabel = (label, action) =>
+  action === 'count' ? `Počet: ${game.count}` :
+  action === 'occlusion' ? `Zakrývanie: ${occlusionText()}` :
+  action === 'room' ? `Izba: ${room.show ? 'ukázať' : 'skrytá'}` : label;
+const menu = { open: false, hover: -1 };
+menu.panel = makePanel(0.5, 0.7, 640, (g, w, h) => {
+  g.clearRect(0, 0, w, h);
+  roundRect(g, 0, 0, w, h, 30, 'rgba(20, 30, 50, 0.9)');
+  g.fillStyle = '#fff';
+  g.font = 'bold 48px sans-serif';
+  g.textAlign = 'center';
+  g.fillText('Menu', w / 2, 70);
+  MENU_ITEMS.forEach(([label, action], i) => {
+    const r = itemRect(i, w, h);
+    roundRect(g, r.x, r.y, r.w, r.h, 18, i === menu.hover ? '#3a8ee6' : 'rgba(255,255,255,0.12)');
+    g.fillStyle = '#fff';
+    g.font = '40px sans-serif';
+    g.fillText(menuLabel(label, action), w / 2, r.y + r.h / 2 + 14);
+  });
+  g.textAlign = 'left';
+});
+function itemRect(i, w, h) {
+  return { x: w * 0.1, y: h * 0.14 + i * h * 0.138, w: w * 0.8, h: h * 0.11 };
+}
+menu.panel.mesh.visible = false;
+scene.add(menu.panel.mesh);
+
+function openMenu() {
+  inFront(menu.panel.mesh, 0.8, -0.1);
+  menu.panel.mesh.visible = true;
+  menu.open = true;
+  for (const hand of hands) { hand.laser.visible = true; hand.detecting = false; }
+}
+
+function closeMenu() {
+  menu.open = false;
+  menu.panel.mesh.visible = false;
+  for (const hand of hands) hand.laser.visible = false;
+}
+
+const raycaster = new THREE.Raycaster();
+function pointedItem(hand) {
+  const c = hand.controller;
+  raycaster.ray.origin.setFromMatrixPosition(c.matrixWorld);
+  raycaster.ray.direction.set(0, 0, -1).transformDirection(c.matrixWorld);
+  const hit = raycaster.intersectObject(menu.panel.mesh)[0];
+  if (!hit) return -1;
+  const { width: w, height: h } = menu.panel.canvas;
+  const x = hit.uv.x * w, y = (1 - hit.uv.y) * h;
+  return MENU_ITEMS.findIndex((_, i) => {
+    const r = itemRect(i, w, h);
+    return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+  });
+}
+
+function menuClick(hand) {
+  const i = pointedItem(hand);
+  if (i < 0) return;
+  buzz(hand, 0.5, 40);
+  const action = MENU_ITEMS[i][1];
+  if (action === 'resume') closeMenu();
+  if (action === 'new') { closeMenu(); newGame(); }
+  if (action === 'count') {                          // iný počet = hneď nová hra
+    game.count = COUNTS[(COUNTS.indexOf(game.count) + 1) % COUNTS.length];
+    if (game.state !== 'wait') newGame();
+  }
+  if (action === 'occlusion') occlusion.on = !occlusion.on;
+  if (action === 'room') room.show = !room.show;
+  if (action === 'quit') { closeMenu(); renderer.xr.getSession().end(); }
+}
+
+let yWas = false;
+function menuButton() {
+  const left = hands.find(h => h.side === 'left');
+  const b = left && left.gamepad && left.gamepad.buttons[5];
+  const pressed = !!(b && b.pressed);
+  if (pressed && !yWas) menu.open ? closeMenu() : openMenu();
+  yWas = pressed;
+}
+
+function updateMenu() {
+  let hover = -1;
+  for (const hand of hands) {
+    const i = pointedItem(hand);
+    if (i >= 0) hover = i;
+  }
+  menu.hover = hover;
+  menu.panel.refresh(`${hover} ${game.count} ${occlusionText()} ${room.show}`);
+}
+
+// ------------------------------------------------------------ ukázať izbu (na kontrolu)
+// obrysy nábytku tak, ako ich hra vidí (krabice), a obrys podlahy – každú sekundu nanovo
+const roomView = new THREE.Group();
+scene.add(roomView);
+let roomViewAt = -1;
+function updateRoomView(t) {
+  roomView.visible = room.show;
+  if (!room.show || t - roomViewAt < 1) return;
+  roomViewAt = t;
+  for (const c of [...roomView.children]) { roomView.remove(c); c.geometry.dispose(); }
+  for (const b of furnitureBoxes()) {
+    const edges = new THREE.LineSegments(
+      new THREE.EdgesGeometry(new THREE.BoxGeometry(b.ha * 2, b.top - b.bottom, b.hb * 2)),
+      new THREE.LineBasicMaterial({ color: 0xffcc00 }));
+    edges.position.set(b.c.x, (b.top + b.bottom) / 2, b.c.z);
+    edges.rotation.y = Math.atan2(-b.ua.z, b.ua.x);
+    roomView.add(edges);
+  }
+  const poly = floorPoly();
+  if (poly) roomView.add(new THREE.LineLoop(
+    new THREE.BufferGeometry().setFromPoints(poly.map(p => new THREE.Vector3(p.x, floorY + 0.01, p.z))),
+    new THREE.LineBasicMaterial({ color: 0x33cc66 })));
+}
+
+// ------------------------------------------------------------ zakrývanie (hĺbkový senzor)
+const occlusion = { on: true };
+function occlusionText() {
+  if (!renderer.xr.isPresenting) return occlusion.on ? 'zap' : 'vyp';
+  if (!renderer.xr.hasDepthSensing()) return 'nejde';
+  return occlusion.on ? 'zap' : 'vyp';
+}
+function updateOcclusion() {
+  const mesh = renderer.xr.isPresenting && renderer.xr.getDepthSensingMesh();
+  if (!mesh) return;
+  mesh.material.colorWrite = false;
+  mesh.visible = occlusion.on;
+}
+
+// ------------------------------------------------------------ slučka
+const clock = new THREE.Clock();
+let xrTime = 0;              // ako dlho beží AR (na čakanie na izbu)
+renderer.setAnimationLoop((time, frame) => {
+  if (frame) updateRoom(frame);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const t = clock.elapsedTime;
+  if (renderer.xr.isPresenting) {
+    xrTime += dt;
+    menuButton();
+  } else {
+    xrTime = 0;
+    if (game.state !== 'wait') { clearGems(); game.state = 'wait'; }
+    if (menu.open) closeMenu();
+    msg.panel.mesh.visible = false;
+  }
+  furnitureCount = furnitureBoxes().length;
+  if (menu.open) updateMenu();
+  else if (game.state === 'play') {
+    game.time += dt;
+    checkTouch();
+    detector(t);
+  }
+  updateGems(t);
+  updateBursts(dt);
+  updateRoomView(t);
+  if (msg.panel.mesh.visible && t > msg.until) msg.panel.mesh.visible = false;
+  help.refresh(`${game.state} ${game.found} ${game.gems.length} ${Math.floor(game.time)} ${game.count} ` +
+               `${furnitureCount} ${occlusionText()}`);
+  updateOcclusion();
+  renderer.render(scene, camera);
+  // poloha hlavy je v kamere až po prvom vykreslení; daj Questu chvíľu poslať izbu
+  if (renderer.xr.isPresenting && game.state === 'wait' && xrTime > ROOM_WAIT &&
+      camera.position.lengthSq() > 0) newGame();
+});
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>
