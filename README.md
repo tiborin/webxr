@@ -1,9 +1,12 @@
 # WebXR – zmiešaná realita
 
-Spusti v prehliadači v Queste: **https://tiborin.github.io/webxr/** a stlač START AR.
+Aplikácie pre Meta Quest, bežia priamo v prehliadači (bez PC). V Queste otvor:
 
-Kocky v tvojej izbe (passthrough): spúšť pridá kocku do ruky a tá padne na skutočnú podlahu, bočné tlačidlo kocku chytí, pustením ju hodíš. Postavené na [three.js](https://threejs.org/).
+**https://tiborin.github.io/webxr/** – vyber aplikáciu a stlač START AR.
 
-Ak kocky nepadajú na zem: polož ovládač na podlahu a stlač A alebo X.
-Y otvorí menu (aj Koniec), nápoveda je na ľavej ruke.
-V menu (Y) položka Izba ukáže steny, podlahu a nábytok zo Space Setupu (obrysy / plochy / sieť).
+| Aplikácia | Adresa | Čo robí |
+|---|---|---|
+| Kocky | [/webxr/kocky/](https://tiborin.github.io/webxr/kocky/) | Vytváraj, chytaj a hádž kocky v svojej izbe; ukáže steny a nábytok zo Space Setupu |
+
+V každej aplikácii: **Y** = menu (aj Koniec), nápoveda je na ľavej ruke.
+Postavené na [three.js](https://threejs.org/).
