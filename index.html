@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<!--
+  WebXR v zmiešanej realite – najmenší príklad.
+  Otvor v prehliadači v Queste, stlač „START AR“: uvidíš svoju izbu (passthrough)
+  a pred sebou točiacu sa kocku. Spúšť na ovládači pridá kocku tam, kde máš ruku.
+
+  Ako to funguje:
+    three.js  – knižnica na 3D v prehliadači (scéna, kamera, kocky, svetlo)
+    WebXR     – rozhranie prehliadača pre VR/AR okuliare; three.js ho obsluhuje za nás
+    ARButton  – tlačidlo, ktoré spustí sedenie 'immersive-ar' = 3D cez obraz z kamier okuliarov
+-->
+<html lang="sk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WebXR – zmiešaná realita</title>
+  <style>body { margin: 0; background: #222; color: #eee; font-family: sans-serif; }
+         p { padding: 1em; }</style>
+  <!-- import map: odkiaľ sa stiahne three.js (z internetu, nič netreba inštalovať) -->
+  <script type="importmap">
+    { "imports": {
+        "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/" } }
+  </script>
+</head>
+<body>
+<p>Otvor túto stránku v prehliadači v Queste a stlač tlačidlo dole.</p>
+<script type="module">
+import * as THREE from 'three';
+import { ARButton } from 'three/addons/webxr/ARButton.js';
+
+// 1. renderer: alpha = priehľadné pozadie, aby bolo vidieť izbu za 3D vecami
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.xr.enabled = true;                         // zapne WebXR
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(ARButton.createButton(renderer));   // tlačidlo „START AR“
+
+// 2. scéna a kamera (v AR kameru riadia okuliare – poloha hlavy)
+const scene = new THREE.Scene();                    // bez pozadia = passthrough
+const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.01, 20);
+
+// 3. svetlo, aby kocky neboli ploché
+scene.add(new THREE.HemisphereLight(0xffffff, 0x444466, 2.5));
+
+// 4. točiaca sa kocka 20 cm, 1 m pred tebou vo výške očí (súradnice v metroch)
+const cube = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.2, 0.2),
+                            new THREE.MeshStandardMaterial({ color: 0xff8800 }));
+cube.position.set(0, 1.4, -1);
+scene.add(cube);
+
+// 5. ovládače: spúšť („select“) pridá malú kocku náhodnej farby na miesto ruky.
+//    getController(0) a (1) sú dva ovládače – ktorý je ľavý a ktorý pravý, určí Quest sám.
+for (const i of [0, 1]) {
+  const controller = renderer.xr.getController(i);
+  controller.addEventListener('select', () => {
+    const box = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.08, 0.08),
+                               new THREE.MeshStandardMaterial({ color: Math.random() * 0xffffff }));
+    box.position.copy(controller.position);
+    box.quaternion.copy(controller.quaternion);
+    scene.add(box);
+  });
+  scene.add(controller);
+}
+
+// 6. slučka: každý snímok pootočí kocku a nakreslí scénu (pre obe oči to urobí three.js)
+renderer.setAnimationLoop(() => {
+  cube.rotation.x += 0.01;
+  cube.rotation.y += 0.015;
+  renderer.render(scene, camera);
+});
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>
