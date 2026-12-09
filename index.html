@@ -6,7 +6,7 @@
     spúšť          pridá kocku do ruky – pustí sa a padá
     bočné tlačidlo chytí kocku, ktorej sa dotýkaš (svieti); pustíš = hodíš ju
     A alebo X      polož ovládač na zem a stlač – tam bude podlaha (ak kocky padajú zle)
-    Y              menu (Pokračovať / Izba / Nastaviť izbu / Zmazať kocky / Koniec)
+    Y              menu (Pokračovať / Izba / Izby / Nastaviť izbu / Zmazať kocky / Koniec)
                    – mier ovládačom a stlač spúšť
   Izba: Quest pozná steny, podlahu a nábytok zo Space Setupu a z naskenovanej siete izby.
   Stránka ich môže ukázať ako obrysy s nápismi, farebné plochy alebo sieť (prepína sa v menu).
@@ -34,7 +34,7 @@
   </script>
 </head>
 <body>
-<p>Otvor túto stránku v prehliadači v Queste a stlač tlačidlo dole. <small>(verzia 7)</small></p>
+<p>Otvor túto stránku v prehliadači v Queste a stlač tlačidlo dole. <small>(verzia 8)</small></p>
 <script type="module">
 import * as THREE from 'three';
 
@@ -62,7 +62,7 @@ document.body.appendChild(renderer.domElement);
 // tlačidlo „START AR“ – spustí sedenie 'immersive-ar' (passthrough) so skutočnou podlahou.
 // (Hotové ARButton z three.js nepoužívame: natvrdo zapína 'local', kde y = 0 je výška hlavy.)
 const button = document.createElement('button');
-button.textContent = 'START AR (v7)';
+button.textContent = 'START AR (v8)';
 button.style.cssText = 'position:absolute; bottom:20px; left:50%; transform:translateX(-50%);' +
                        'padding:16px 32px; font-size:20px; border-radius:8px;';
 document.body.appendChild(button);
@@ -236,11 +236,14 @@ help.mesh.position.set(0, 0.07, 0.06);
 help.mesh.rotation.x = -Math.PI / 4;
 
 // menu: otvorí sa 0,8 m pred tebou, kým je otvorené, kocky stoja
-const MENU_ITEMS = [['Pokračovať', 'resume'], ['Izba: …', 'room'], ['Nastaviť izbu', 'capture'],
+const MENU_ITEMS = [['Pokračovať', 'resume'], ['Izba: …', 'room'], ['Izby: …', 'rooms'],
+                    ['Nastaviť izbu', 'capture'],
                     ['Zmazať kocky', 'clear'], ['Koniec', 'quit']];
-const menuLabel = (label, action) => action === 'room' ? `Izba: ${ROOM_MODES[room.mode]}` : label;
+const menuLabel = (label, action) =>
+  action === 'room' ? `Izba: ${ROOM_MODES[room.mode]}` :
+  action === 'rooms' ? `Izby: ${room.onlyHere ? 'len táto' : 'všetky'}` : label;
 const menu = { open: false, hover: -1 };
-menu.panel = makePanel(0.5, 0.6, 640, (g, w, h) => {
+menu.panel = makePanel(0.5, 0.7, 640, (g, w, h) => {
   g.clearRect(0, 0, w, h);
   roundRect(g, 0, 0, w, h, 30, 'rgba(20, 30, 50, 0.9)');
   g.fillStyle = '#fff';
@@ -257,7 +260,7 @@ menu.panel = makePanel(0.5, 0.6, 640, (g, w, h) => {
   g.textAlign = 'left';
 });
 function itemRect(i, w, h) {                         // kde je položka i (v pixeloch canvasu)
-  return { x: w * 0.1, y: h * 0.17 + i * h * 0.165, w: w * 0.8, h: h * 0.135 };
+  return { x: w * 0.1, y: h * 0.15 + i * h * 0.14, w: w * 0.8, h: h * 0.115 };
 }
 menu.panel.mesh.visible = false;
 scene.add(menu.panel.mesh);
@@ -304,6 +307,7 @@ function menuClick(hand) {
   const action = MENU_ITEMS[i][1];
   if (action === 'resume') closeMenu();
   if (action === 'room') room.mode = (room.mode + 1) % ROOM_MODES.length;   // menu ostane otvorené
+  if (action === 'rooms') room.onlyHere = !room.onlyHere;
   if (action === 'capture') {                        // spustí Space Setup Questu (raz za sedenie)
     const session = renderer.xr.getSession();
     if (session.initiateRoomCapture) session.initiateRoomCapture().catch(() => {});
@@ -334,7 +338,7 @@ function updateMenu() {
     if (i >= 0) hover = i;
   }
   menu.hover = hover;
-  menu.panel.refresh(`${hover} ${room.mode}`);
+  menu.panel.refresh(`${hover} ${room.mode} ${room.onlyHere}`);
 }
 
 // ------------------------------------------------------------ izba zo Space Setupu
@@ -345,7 +349,10 @@ function updateMenu() {
 //                          = naskenovaná izba (Quest 3)
 // Pre každú vec si držíme skupinu 3D objektov (obrys, plocha, nápis, mriežka); režim určí, čo vidno.
 const ROOM_MODES = ['vypnutá', 'obrysy', 'plochy', 'sieť'];
-const room = { mode: 1, planes: new Map(), meshes: new Map(), manualFloor: false };
+const room = { mode: 1, planes: new Map(), meshes: new Map(), manualFloor: false,
+               onlyHere: true,                       // ukázať len izbu, v ktorej stojíš
+               here: null };                         // podlaha izby, v ktorej stojíš
+const NEAR_ROOM = 0.4;       // veci do 40 cm od okraja podlahy patria k izbe (steny, dvere)
 
 const NAMES = { wall: 'stena', floor: 'podlaha', ceiling: 'strop', table: 'stôl', desk: 'stôl',
   couch: 'gauč', door: 'dvere', 'door frame': 'dvere', window: 'okno', 'window frame': 'okno',
@@ -391,10 +398,12 @@ function buildPlane(plane) {
   const text = makeLabel(nameOf(label), color);
   const mid = pts.reduce((a, p) => a.add(p), new THREE.Vector3()).divideScalar(pts.length);
   text.position.copy(mid).setY(0.05);
+  const flat = pts.map(p => new THREE.Vector3(p.x, 0, p.z));   // obrys bez nadvihnutia (podlaha)
   const group = new THREE.Group();
   group.matrixAutoUpdate = false;                    // polohu dáva Quest ako hotovú maticu
   group.add(outline, fill, text);
-  return { group, outline, fill, text, label, time: plane.lastChangedTime };
+  return { group, outline, fill, text, label, time: plane.lastChangedTime,
+           localCenter: mid.clone().setY(0), localPoly: flat };
 }
 
 // jedna sieť: nábytok (krabica) alebo celá naskenovaná izba
@@ -426,18 +435,19 @@ function buildMesh(mesh) {
     text.position.set((box.min.x + box.max.x) / 2, box.max.y + 0.08, (box.min.z + box.max.z) / 2);
     group.add(outline, fill, text);
   }
-  return { group, outline, fill, text, wire, label, isRoom, time: mesh.lastChangedTime };
+  return { group, outline, fill, text, wire, label, isRoom, time: mesh.lastChangedTime,
+           localCenter: center, localBox: box };
 }
 
 // čo je v akom režime vidno
 function showParts(item, isMesh) {
   const m = ROOM_MODES[room.mode];
-  item.group.visible = m !== 'vypnutá';
+  item.group.visible = m !== 'vypnutá' && inThisRoom(item);
   if (item.outline) item.outline.visible = m === 'obrysy';
   if (item.fill) item.fill.visible = m === 'plochy';
   if (item.text) item.text.visible = m === 'obrysy' || m === 'plochy';
   if (item.wire) item.wire.visible = m === 'sieť';
-  if (isMesh && item.isRoom) item.group.visible = m === 'sieť';   // sken izby len v režime sieť
+  if (isMesh && item.isRoom) item.group.visible = m === 'sieť' && inThisRoom(item);   // len v režime sieť
 }
 
 // zosúladí naše objekty s tým, čo Quest práve pozná (nové pridá, zmenené prestavia, zmiznuté zmaže)
@@ -457,16 +467,63 @@ function sync(found, store, build, spaceOf, isMesh, frame, ref) {
     const pose = frame.getPose(spaceOf(thing), ref);
     if (pose) item.group.matrix.fromArray(pose.transform.matrix);
     item.group.matrixWorldNeedsUpdate = true;
-    showParts(item, isMesh);
-    // podlaha z izby: ak si ju nenastavil ručne, kocky padajú na skutočnú podlahu zo Space Setupu
-    if (!isMesh && item.label === 'floor' && pose && !room.manualFloor) floorY = pose.transform.position.y;
+    // poloha vo svete: stred (a pre podlahu celý obrys, pre sken izby krabica okolo neho)
+    const mat = item.group.matrix;
+    item.center = item.localCenter.clone().applyMatrix4(mat);
+    if (item.localPoly) item.poly = item.localPoly.map(p => p.clone().applyMatrix4(mat));
+    if (item.isRoom) item.box = item.localBox.clone().applyMatrix4(mat);
   }
+}
+
+// --- len izba, v ktorej stojíš ---
+// Space Setup môže mať viac izieb (celý byt). Izbu, kde stojíš, určí podlaha pod tvojou hlavou;
+// ukážeme len veci, ktorých stred je na nej alebo kúsok od jej okraja (steny, dvere, okná).
+function insidePoly(x, z, poly) {                   // je bod (x, z) vnútri mnohouholníka?
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[i], b = poly[j];
+    if ((a.z > z) !== (b.z > z) && x < (b.x - a.x) * (z - a.z) / (b.z - a.z) + a.x) inside = !inside;
+  }
+  return inside;
+}
+
+function distToPoly(x, z, poly) {                   // vzdialenosť bodu od okraja mnohouholníka
+  let best = Infinity;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[j], b = poly[i];
+    const dx = b.x - a.x, dz = b.z - a.z;
+    const t = Math.max(0, Math.min(1, ((x - a.x) * dx + (z - a.z) * dz) / (dx * dx + dz * dz || 1)));
+    best = Math.min(best, Math.hypot(x - (a.x + t * dx), z - (a.z + t * dz)));
+  }
+  return best;
+}
+
+function inThisRoom(item) {
+  if (!room.onlyHere || !room.here || !item.center) return true;   // nevieme, kde stojíš: všetko
+  if (item === room.here) return true;
+  const poly = room.here.poly;
+  if (item.isRoom) {                                 // sken izby: ak stojíš v jeho krabici
+    const b = item.box, h = camera.position;
+    return h.x >= b.min.x && h.x <= b.max.x && h.z >= b.min.z && h.z <= b.max.z;
+  }
+  const { x, z } = item.center;
+  return insidePoly(x, z, poly) || distToPoly(x, z, poly) < NEAR_ROOM;
 }
 
 function updateRoom(frame) {
   const ref = renderer.xr.getReferenceSpace();
   sync(frame.detectedPlanes, room.planes, buildPlane, p => p.planeSpace, false, frame, ref);
   sync(frame.detectedMeshes, room.meshes, buildMesh, m => m.meshSpace, true, frame, ref);
+  // v ktorej izbe stojíš: podlaha, ktorej obrys obsahuje polohu hlavy (keď vyjdeš von, ostane posledná)
+  const h = camera.position;
+  if (room.here && ![...room.planes.values()].includes(room.here)) room.here = null;   // zmizla
+  for (const item of room.planes.values()) {
+    if (item.label === 'floor' && item.poly && insidePoly(h.x, h.z, item.poly)) room.here = item;
+  }
+  // podlaha izby: ak si ju nenastavil ručne, kocky padajú na skutočnú podlahu zo Space Setupu
+  if (room.here && !room.manualFloor) floorY = room.here.center.y;
+  for (const item of room.planes.values()) showParts(item, false);
+  for (const item of room.meshes.values()) showParts(item, true);
 }
 
 // ------------------------------------------------------------ ovládače
