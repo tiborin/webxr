@@ -6,7 +6,10 @@
     spúšť          pridá kocku do ruky – pustí sa a padá
     bočné tlačidlo chytí kocku, ktorej sa dotýkaš (svieti); pustíš = hodíš ju
     A alebo X      polož ovládač na zem a stlač – tam bude podlaha (ak kocky padajú zle)
-    Y              menu (Pokračovať / Zmazať kocky / Koniec) – mier ovládačom a stlač spúšť
+    Y              menu (Pokračovať / Izba / Nastaviť izbu / Zmazať kocky / Koniec)
+                   – mier ovládačom a stlač spúšť
+  Izba: Quest pozná steny, podlahu a nábytok zo Space Setupu a z naskenovanej siete izby.
+  Stránka ich môže ukázať ako obrysy s nápismi, farebné plochy alebo sieť (prepína sa v menu).
   Nápoveda je na ľavej ruke.
 
   Ako to funguje:
@@ -31,7 +34,7 @@
   </script>
 </head>
 <body>
-<p>Otvor túto stránku v prehliadači v Queste a stlač tlačidlo dole. <small>(verzia 5)</small></p>
+<p>Otvor túto stránku v prehliadači v Queste a stlač tlačidlo dole. <small>(verzia 6)</small></p>
 <script type="module">
 import * as THREE from 'three';
 
@@ -59,7 +62,7 @@ document.body.appendChild(renderer.domElement);
 // tlačidlo „START AR“ – spustí sedenie 'immersive-ar' (passthrough) so skutočnou podlahou.
 // (Hotové ARButton z three.js nepoužívame: natvrdo zapína 'local', kde y = 0 je výška hlavy.)
 const button = document.createElement('button');
-button.textContent = 'START AR (v5)';
+button.textContent = 'START AR (v6)';
 button.style.cssText = 'position:absolute; bottom:20px; left:50%; transform:translateX(-50%);' +
                        'padding:16px 32px; font-size:20px; border-radius:8px;';
 document.body.appendChild(button);
@@ -68,7 +71,10 @@ button.onclick = async () => {
   if (current) { current.end(); return; }
   try {
     const session = await navigator.xr.requestSession('immersive-ar',
-                                                      { requiredFeatures: ['local-floor'] });
+                                                      { requiredFeatures: ['local-floor'],
+                                                        // údaje o izbe (Quest sa opýta na povolenie)
+                                                        optionalFeatures: ['plane-detection',
+                                                                           'mesh-detection'] });
     await renderer.xr.setSession(session);
     button.textContent = 'STOP AR';
     session.addEventListener('end', () => { button.textContent = 'START AR'; });
@@ -212,41 +218,46 @@ function roundRect(g, x, y, w, h, r, fill) {
 }
 
 // nápoveda na ľavej ruke: nad chrbtom ruky, sklopená k tebe
-const help = makePanel(0.16, 0.10, 512, (g, w, h) => {
+const help = makePanel(0.16, 0.11, 512, (g, w, h) => {
   g.clearRect(0, 0, w, h);
   roundRect(g, 0, 0, w, h, 24, 'rgba(20, 30, 50, 0.85)');
   g.fillStyle = '#fff';
   g.font = 'bold 34px sans-serif';
-  g.fillText(`Kocky: ${cubes.length}`, 24, 50);
+  g.fillText(`Kocky: ${cubes.length}   ·   Izba: ${ROOM_MODES[room.mode]}`, 24, 50);
   g.font = '28px sans-serif';
   const lines = ['Spúšť – nová kocka', 'Bočné tlačidlo – chyť / hoď',
                  'A / X na zemi – tu je podlaha', 'Y – menu'];
   lines.forEach((t, i) => g.fillText(t, 24, 100 + i * 50));
+  g.fillStyle = '#9cf';
+  g.font = '24px sans-serif';
+  g.fillText(`Quest poslal: ${room.planes.size} plôch, ${room.meshes.size} sietí`, 24, h - 18);
 });
 help.mesh.position.set(0, 0.07, 0.06);
 help.mesh.rotation.x = -Math.PI / 4;
 
 // menu: otvorí sa 0,8 m pred tebou, kým je otvorené, kocky stoja
-const MENU_ITEMS = [['Pokračovať', 'resume'], ['Zmazať kocky', 'clear'], ['Koniec', 'quit']];
+const MENU_ITEMS = [['Pokračovať', 'resume'], ['Izba: …', 'room'], ['Nastaviť izbu', 'capture'],
+                    ['Zmazať kocky', 'clear'], ['Koniec', 'quit']];
+const menuLabel = (label, action) => action === 'room' ? `Izba: ${ROOM_MODES[room.mode]}` : label;
 const menu = { open: false, hover: -1 };
-menu.panel = makePanel(0.5, 0.42, 640, (g, w, h) => {
+menu.panel = makePanel(0.5, 0.6, 640, (g, w, h) => {
   g.clearRect(0, 0, w, h);
   roundRect(g, 0, 0, w, h, 30, 'rgba(20, 30, 50, 0.9)');
   g.fillStyle = '#fff';
   g.font = 'bold 48px sans-serif';
   g.textAlign = 'center';
   g.fillText('Menu', w / 2, 70);
-  MENU_ITEMS.forEach(([label], i) => {
+  MENU_ITEMS.forEach(([label, action], i) => {
     const r = itemRect(i, w, h);
     roundRect(g, r.x, r.y, r.w, r.h, 18, i === menu.hover ? '#3a8ee6' : 'rgba(255,255,255,0.12)');
     g.fillStyle = '#fff';
     g.font = '40px sans-serif';
-    g.fillText(label, w / 2, r.y + r.h / 2 + 14);
+    g.fillText(menuLabel(label, action), w / 2, r.y + r.h / 2 + 14);
   });
   g.textAlign = 'left';
 });
 function itemRect(i, w, h) {                         // kde je položka i (v pixeloch canvasu)
-  return { x: w * 0.1, y: h * 0.25 + i * h * 0.24, w: w * 0.8, h: h * 0.19 };
+  return { x: w * 0.1, y: h * 0.17 + i * h * 0.165, w: w * 0.8, h: h * 0.135 };
 }
 menu.panel.mesh.visible = false;
 scene.add(menu.panel.mesh);
@@ -292,6 +303,12 @@ function menuClick(hand) {
   buzz(hand, 0.5, 40);
   const action = MENU_ITEMS[i][1];
   if (action === 'resume') closeMenu();
+  if (action === 'room') room.mode = (room.mode + 1) % ROOM_MODES.length;   // menu ostane otvorené
+  if (action === 'capture') {                        // spustí Space Setup Questu (raz za sedenie)
+    const session = renderer.xr.getSession();
+    if (session.initiateRoomCapture) session.initiateRoomCapture().catch(() => {});
+    closeMenu();
+  }
   if (action === 'clear') { clearCubes(); closeMenu(); }
   if (action === 'quit') { closeMenu(); renderer.xr.getSession().end(); }
 }
@@ -317,7 +334,134 @@ function updateMenu() {
     if (i >= 0) hover = i;
   }
   menu.hover = hover;
-  menu.panel.refresh(hover);
+  menu.panel.refresh(`${hover} ${room.mode}`);
+}
+
+// ------------------------------------------------------------ izba zo Space Setupu
+// Quest posiela každý snímok:
+//   frame.detectedPlanes – roviny (stena, podlaha, stôl…): obrys (polygon) v ich vlastnom priestore,
+//                          rovina leží v x/z, os y je kolmica; semanticLabel = čo to je
+//   frame.detectedMeshes – siete trojuholníkov: nábytok ako krabice a jedna veľká 'global mesh'
+//                          = naskenovaná izba (Quest 3)
+// Pre každú vec si držíme skupinu 3D objektov (obrys, plocha, nápis, mriežka); režim určí, čo vidno.
+const ROOM_MODES = ['vypnutá', 'obrysy', 'plochy', 'sieť'];
+const room = { mode: 1, planes: new Map(), meshes: new Map(), manualFloor: false };
+
+const NAMES = { wall: 'stena', floor: 'podlaha', ceiling: 'strop', table: 'stôl', desk: 'stôl',
+  couch: 'gauč', door: 'dvere', 'door frame': 'dvere', window: 'okno', 'window frame': 'okno',
+  screen: 'obrazovka', bed: 'posteľ', lamp: 'lampa', plant: 'rastlina', storage: 'skrinka',
+  shelf: 'polica', 'wall art': 'obraz', other: 'iné', 'global mesh': 'sken izby' };
+const COLORS = { wall: 0x3399ff, floor: 0x33cc66, ceiling: 0xbbbbbb, table: 0xffcc00, desk: 0xffcc00,
+  couch: 0xff8800, door: 0xaa66ff, 'door frame': 0xaa66ff, window: 0xcc88ff, 'window frame': 0xcc88ff,
+  screen: 0x00e5ff, bed: 0xff66aa, storage: 0xaa7744, shelf: 0xaa7744, 'global mesh': 0x00ffcc };
+const nameOf = label => NAMES[label] || label || 'iné';
+const colorOf = label => COLORS[label] ?? 0xffffff;
+
+// nápis = sprite (plôška, ktorá sa vždy natočí k tebe) s textom z canvasu
+function makeLabel(text, color) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256; canvas.height = 64;
+  const g = canvas.getContext('2d');
+  roundRect(g, 0, 0, 256, 64, 16, 'rgba(0, 0, 0, 0.6)');
+  g.fillStyle = '#' + color.toString(16).padStart(6, '0');
+  g.font = 'bold 36px sans-serif';
+  g.textAlign = 'center';
+  g.fillText(text, 128, 45);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, depthTest: false }));
+  sprite.scale.set(0.24, 0.06, 1);
+  return sprite;
+}
+
+const fillMaterial = color => new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.3,
+  side: THREE.DoubleSide, depthWrite: false });
+
+// jedna rovina: obrys + plocha + nápis v strede
+function buildPlane(plane) {
+  const label = plane.semanticLabel || (plane.orientation === 'vertical' ? 'wall' : 'other');
+  const color = colorOf(label);
+  const pts = plane.polygon.map(p => new THREE.Vector3(p.x, 0.005, p.z));   // 5 mm nad rovinou
+  const outline = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(pts),
+                                     new THREE.LineBasicMaterial({ color }));
+  const tris = THREE.ShapeUtils.triangulateShape(pts.map(p => new THREE.Vector2(p.x, p.z)), []);
+  const fillGeo = new THREE.BufferGeometry().setFromPoints(pts);
+  fillGeo.setIndex(tris.flat());
+  const fill = new THREE.Mesh(fillGeo, fillMaterial(color));
+  const text = makeLabel(nameOf(label), color);
+  const mid = pts.reduce((a, p) => a.add(p), new THREE.Vector3()).divideScalar(pts.length);
+  text.position.copy(mid).setY(0.05);
+  const group = new THREE.Group();
+  group.matrixAutoUpdate = false;                    // polohu dáva Quest ako hotovú maticu
+  group.add(outline, fill, text);
+  return { group, outline, fill, text, label, time: plane.lastChangedTime };
+}
+
+// jedna sieť: nábytok (krabica) alebo celá naskenovaná izba
+function buildMesh(mesh) {
+  const label = mesh.semanticLabel || 'other';
+  const color = colorOf(label);
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(mesh.vertices), 3));
+  geo.setIndex(new THREE.BufferAttribute(new Uint32Array(mesh.indices), 1));
+  const isRoom = label === 'global mesh';
+  const outline = isRoom ? null : new THREE.LineSegments(new THREE.EdgesGeometry(geo, 30),
+                                                         new THREE.LineBasicMaterial({ color }));
+  const fill = isRoom ? null : new THREE.Mesh(geo, fillMaterial(color));
+  const wire = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color, wireframe: true,
+                                                                  transparent: true, opacity: 0.35 }));
+  let text = null;
+  const group = new THREE.Group();
+  group.matrixAutoUpdate = false;
+  group.add(wire);
+  if (!isRoom) {
+    geo.computeBoundingBox();
+    const box = geo.boundingBox;
+    text = makeLabel(nameOf(label), color);
+    text.position.set((box.min.x + box.max.x) / 2, box.max.y + 0.08, (box.min.z + box.max.z) / 2);
+    group.add(outline, fill, text);
+  }
+  return { group, outline, fill, text, wire, label, isRoom, time: mesh.lastChangedTime };
+}
+
+// čo je v akom režime vidno
+function showParts(item, isMesh) {
+  const m = ROOM_MODES[room.mode];
+  item.group.visible = m !== 'vypnutá';
+  if (item.outline) item.outline.visible = m === 'obrysy';
+  if (item.fill) item.fill.visible = m === 'plochy';
+  if (item.text) item.text.visible = m === 'obrysy' || m === 'plochy';
+  if (item.wire) item.wire.visible = m === 'sieť';
+  if (isMesh && item.isRoom) item.group.visible = m === 'sieť';   // sken izby len v režime sieť
+}
+
+// zosúladí naše objekty s tým, čo Quest práve pozná (nové pridá, zmenené prestavia, zmiznuté zmaže)
+function sync(found, store, build, spaceOf, isMesh, frame, ref) {
+  if (!found) return;
+  for (const [thing, item] of store) {
+    if (!found.has(thing)) { scene.remove(item.group); store.delete(thing); }
+  }
+  for (const thing of found) {
+    let item = store.get(thing);
+    if (item && item.time !== thing.lastChangedTime) { scene.remove(item.group); item = null; }
+    if (!item) {
+      item = build(thing);
+      store.set(thing, item);
+      scene.add(item.group);
+    }
+    const pose = frame.getPose(spaceOf(thing), ref);
+    if (pose) item.group.matrix.fromArray(pose.transform.matrix);
+    item.group.matrixWorldNeedsUpdate = true;
+    showParts(item, isMesh);
+    // podlaha z izby: ak si ju nenastavil ručne, kocky padajú na skutočnú podlahu zo Space Setupu
+    if (!isMesh && item.label === 'floor' && pose && !room.manualFloor) floorY = pose.transform.position.y;
+  }
+}
+
+function updateRoom(frame) {
+  const ref = renderer.xr.getReferenceSpace();
+  sync(frame.detectedPlanes, room.planes, buildPlane, p => p.planeSpace, false, frame, ref);
+  sync(frame.detectedMeshes, room.meshes, buildMesh, m => m.meshSpace, true, frame, ref);
 }
 
 // ------------------------------------------------------------ ovládače
@@ -455,6 +599,7 @@ function floorButton() {
     const pressed = !!(b && b.pressed);
     if (pressed && !wasPressed[i]) {
       floorY = hand.controller.position.y - PAD_BOTTOM;
+      room.manualFloor = true;                       // podlahu z izby už neprepisuj
       buzz(hand, 0.8, 120);
     }
     wasPressed[i] = pressed;
@@ -463,7 +608,8 @@ function floorButton() {
 
 // ------------------------------------------------------------ slučka (každý snímok)
 const clock = new THREE.Clock();
-renderer.setAnimationLoop(() => {
+renderer.setAnimationLoop((time, frame) => {
+  if (frame) updateRoom(frame);                      // frame = údaje z okuliarov pre tento snímok
   const dt = Math.min(clock.getDelta(), 0.05);
   const t = clock.elapsedTime;
   if (renderer.xr.isPresenting) { menuButton(); if (!menu.open) floorButton(); }
@@ -471,7 +617,7 @@ renderer.setAnimationLoop(() => {
   for (const hand of hands) remember(hand, t);
   if (menu.open) updateMenu();
   else { physics(dt); highlight(); }
-  help.refresh(cubes.length);
+  help.refresh(`${cubes.length} ${room.mode} ${room.planes.size} ${room.meshes.size}`);
   renderer.render(scene, camera);                    // pre obe oči to urobí three.js
   // poloha hlavy je v kamere až po prvom vykreslení v AR
   if (renderer.xr.isPresenting && !started && camera.position.lengthSq() > 0) placeStart();
