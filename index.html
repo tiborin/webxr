@@ -9,7 +9,7 @@
   Ako to funguje:
     three.js  – knižnica na 3D v prehliadači (scéna, kamera, kocky, svetlo)
     WebXR     – rozhranie prehliadača pre VR/AR okuliare; three.js ho obsluhuje za nás
-    ARButton  – tlačidlo, ktoré spustí sedenie 'immersive-ar' = 3D cez obraz z kamier okuliarov
+    tlačidlo  – spustí sedenie 'immersive-ar' = 3D cez obraz z kamier okuliarov
     fyzika    – vlastná, jednoduchá: gravitácia, odraz od podlahy (y = 0 je skutočná podlaha,
                 Quest ju pozná z nastavenia hranice), trenie, kocky sa od seba odtláčajú
 -->
@@ -31,7 +31,6 @@
 <p>Otvor túto stránku v prehliadači v Queste a stlač tlačidlo dole.</p>
 <script type="module">
 import * as THREE from 'three';
-import { ARButton } from 'three/addons/webxr/ARButton.js';
 
 // ------------------------------------------------------------ nastavenia fyziky
 const GRAVITY = 9.81;        // m/s², ako naozaj
@@ -44,9 +43,31 @@ const MAX_CUBES = 60;        // najstaršie kocky nad tento počet zmiznú
 // 1. renderer: alpha = priehľadné pozadie, aby bolo vidieť izbu za 3D vecami
 const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
 renderer.setSize(window.innerWidth, window.innerHeight);
-renderer.xr.enabled = true;                         // zapne WebXR (y = 0 je podlaha izby)
+renderer.xr.enabled = true;                         // zapne WebXR
+renderer.xr.setReferenceSpaceType('local-floor');   // súradnice: y = 0 je skutočná podlaha izby
 document.body.appendChild(renderer.domElement);
-document.body.appendChild(ARButton.createButton(renderer));   // tlačidlo „START AR“
+
+// tlačidlo „START AR“ – spustí sedenie 'immersive-ar' (passthrough) so skutočnou podlahou.
+// (Hotové ARButton z three.js nepoužívame: natvrdo zapína 'local', kde y = 0 je výška hlavy.)
+const button = document.createElement('button');
+button.textContent = 'START AR';
+button.style.cssText = 'position:absolute; bottom:20px; left:50%; transform:translateX(-50%);' +
+                       'padding:16px 32px; font-size:20px; border-radius:8px;';
+document.body.appendChild(button);
+button.onclick = async () => {
+  const current = renderer.xr.getSession();
+  if (current) { current.end(); return; }
+  try {
+    const session = await navigator.xr.requestSession('immersive-ar',
+                                                      { requiredFeatures: ['local-floor'] });
+    await renderer.xr.setSession(session);
+    button.textContent = 'STOP AR';
+    session.addEventListener('end', () => { button.textContent = 'START AR'; });
+  } catch (e) {
+    button.textContent = 'AR nejde: ' + e.message;
+  }
+};
+if (!navigator.xr) button.textContent = 'Tento prehliadač nevie WebXR (HTTPS?)';
 
 // 2. scéna a kamera (v AR kameru riadia okuliare – poloha hlavy)
 const scene = new THREE.Scene();                    // bez pozadia = passthrough
