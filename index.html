@@ -34,7 +34,7 @@
   </script>
 </head>
 <body>
-<p>Otvor túto stránku v prehliadači v Queste a stlač tlačidlo dole. <small>(verzia 6)</small></p>
+<p>Otvor túto stránku v prehliadači v Queste a stlač tlačidlo dole. <small>(verzia 7)</small></p>
 <script type="module">
 import * as THREE from 'three';
 
@@ -62,7 +62,7 @@ document.body.appendChild(renderer.domElement);
 // tlačidlo „START AR“ – spustí sedenie 'immersive-ar' (passthrough) so skutočnou podlahou.
 // (Hotové ARButton z three.js nepoužívame: natvrdo zapína 'local', kde y = 0 je výška hlavy.)
 const button = document.createElement('button');
-button.textContent = 'START AR (v6)';
+button.textContent = 'START AR (v7)';
 button.style.cssText = 'position:absolute; bottom:20px; left:50%; transform:translateX(-50%);' +
                        'padding:16px 32px; font-size:20px; border-radius:8px;';
 document.body.appendChild(button);
@@ -404,9 +404,16 @@ function buildMesh(mesh) {
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(mesh.vertices), 3));
   geo.setIndex(new THREE.BufferAttribute(new Uint32Array(mesh.indices), 1));
-  const isRoom = label === 'global mesh';
-  const outline = isRoom ? null : new THREE.LineSegments(new THREE.EdgesGeometry(geo, 30),
-                                                         new THREE.LineBasicMaterial({ color }));
+  // sken izby: podľa nápisu, alebo podľa veľkosti (nábytok je krabica s pár vrcholmi)
+  const isRoom = /global/i.test(label) || mesh.vertices.length / 3 > 1000;
+  // obrys nábytku = hrany krabice, ktorá ho obaľuje (hrany samotnej siete by vyzerali ako mriežka)
+  geo.computeBoundingBox();
+  const box = geo.boundingBox;
+  const size = box.getSize(new THREE.Vector3()), center = box.getCenter(new THREE.Vector3());
+  const outline = isRoom ? null : new THREE.LineSegments(
+    new THREE.EdgesGeometry(new THREE.BoxGeometry(size.x, size.y, size.z)),
+    new THREE.LineBasicMaterial({ color }));
+  if (outline) outline.position.copy(center);
   const fill = isRoom ? null : new THREE.Mesh(geo, fillMaterial(color));
   const wire = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color, wireframe: true,
                                                                   transparent: true, opacity: 0.35 }));
@@ -415,8 +422,6 @@ function buildMesh(mesh) {
   group.matrixAutoUpdate = false;
   group.add(wire);
   if (!isRoom) {
-    geo.computeBoundingBox();
-    const box = geo.boundingBox;
     text = makeLabel(nameOf(label), color);
     text.position.set((box.min.x + box.max.x) / 2, box.max.y + 0.08, (box.min.z + box.max.z) / 2);
     group.add(outline, fill, text);
