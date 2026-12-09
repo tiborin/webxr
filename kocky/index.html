@@ -6,7 +6,8 @@
     spúšť          pridá kocku do ruky – pustí sa a padá
     bočné tlačidlo chytí kocku, ktorej sa dotýkaš (svieti); pustíš = hodíš ju
     A alebo X      polož ovládač na zem a stlač – tam bude podlaha (ak kocky padajú zle)
-    Y              menu (Pokračovať / Izba / Izby / Nastaviť izbu / Zmazať kocky / Koniec)
+    Y              menu (Pokračovať / Tvar / Izba / Izby / Nastaviť izbu / Zmazať všetko / Koniec)
+  Tvar: lopty (kotúľajú sa, viac skáču) alebo kocky – platí pre nové, staré ostanú.
                    – mier ovládačom a stlač spúšť
   Izba: Quest pozná steny, podlahu a nábytok zo Space Setupu a z naskenovanej siete izby.
   Stránka ich môže ukázať ako obrysy s nápismi, farebné plochy alebo sieť (prepína sa v menu).
@@ -36,14 +37,17 @@
 </head>
 <body>
 <p><a href="../" style="color:#9cf">← späť na zoznam</a></p>
-<p>Kocky v zmiešanej realite. Otvor túto stránku v prehliadači v Queste a stlač tlačidlo dole. <small>(verzia 9)</small></p>
+<p>Kocky v zmiešanej realite. Otvor túto stránku v prehliadači v Queste a stlač tlačidlo dole. <small>(verzia 10)</small></p>
 <script type="module">
 import * as THREE from 'three';
 
 // ------------------------------------------------------------ nastavenia fyziky
 const GRAVITY = 9.81;        // m/s², ako naozaj
-const BOUNCE = 0.45;         // koľko rýchlosti ostane po odraze od podlahy (0 = žiadny odraz)
+const BOUNCE = 0.45;         // koľko rýchlosti ostane po odraze kocky (0 = žiadny odraz)
 const FRICTION = 4.0;        // ako rýchlo sa kocka na zemi zastaví
+const BALL_BOUNCE = 0.7;     // lopta skáče viac
+const BALL_ROLL = 0.6;       // lopta sa kotúľa dlho (malé trenie)
+let shape = 'ball';          // čo vytvára spúšť: 'ball' alebo 'cube' (menu Tvar)
 const GRAB_REACH = 0.06;     // ako ďaleko od povrchu kocky ju ešte chytíš (m)
 const THROW_WINDOW = 0.08;   // z pohybu ruky za posledných 0,08 s sa vypočíta rýchlosť hodu
 const MAX_CUBES = 60;        // najstaršie kocky nad tento počet zmiznú
@@ -64,7 +68,7 @@ document.body.appendChild(renderer.domElement);
 // tlačidlo „START AR“ – spustí sedenie 'immersive-ar' (passthrough) so skutočnou podlahou.
 // (Hotové ARButton z three.js nepoužívame: natvrdo zapína 'local', kde y = 0 je výška hlavy.)
 const button = document.createElement('button');
-button.textContent = 'START AR (v9)';
+button.textContent = 'START AR (v10)';
 button.style.cssText = 'position:absolute; bottom:20px; left:50%; transform:translateX(-50%);' +
                        'padding:16px 32px; font-size:20px; border-radius:8px;';
 document.body.appendChild(button);
@@ -100,13 +104,19 @@ scene.add(sun);
 // Každá kocka si pamätá rýchlosť (vel), otáčanie (spin) a polovicu veľkosti (half).
 const cubes = [];
 
-function addCube(size, color, position, floating = false) {
-  const mesh = new THREE.Mesh(new THREE.BoxGeometry(size, size, size),
-                              new THREE.MeshStandardMaterial({ color, roughness: 0.5 }));
+function addCube(size, color, position, floating = false, kind = shape) {
+  const ball = kind === 'ball';
+  const geometry = ball ? new THREE.SphereGeometry(size / 2, 32, 16)
+                        : new THREE.BoxGeometry(size, size, size);
+  // lopta má pruhy (inak by nebolo vidno, že sa kotúľa)
+  const material = new THREE.MeshStandardMaterial(ball ? { map: ballTexture(color), roughness: 0.35 }
+                                                       : { color, roughness: 0.5 });
+  const mesh = new THREE.Mesh(geometry, material);
   mesh.position.copy(position);
   scene.add(mesh);
+  // half = polomer gule pre fyziku (pri kocke polovica hrany)
   const cube = { mesh, half: size / 2, vel: new THREE.Vector3(), spin: new THREE.Vector3(),
-                 floating, heldBy: null };
+                 floating, heldBy: null, ball };
   cubes.push(cube);
   if (cubes.length > MAX_CUBES) {                   // príliš veľa – zmaž najstaršiu (nie držanú)
     const i = cubes.findIndex(c => !c.heldBy && c !== cube);
@@ -115,7 +125,24 @@ function addCube(size, color, position, floating = false) {
   return cube;
 }
 
-// veľká oranžová kocka sa vznáša a točí, kým ju nechytíš – potom už padá ako ostatné
+// textúra lopty: pruhy vo farbe lopty a bielej, plus biely pás okolo „rovníka“
+function ballTexture(color) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 128; canvas.height = 64;
+  const g = canvas.getContext('2d');
+  const hex = '#' + new THREE.Color(color).getHexString();
+  for (let i = 0; i < 6; i++) {
+    g.fillStyle = i % 2 ? '#ffffff' : hex;
+    g.fillRect(i * canvas.width / 6, 0, canvas.width / 6 + 1, canvas.height);
+  }
+  g.fillStyle = hex;
+  g.fillRect(0, canvas.height / 2 - 4, canvas.width, 8);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return texture;
+}
+
+// veľká oranžová lopta sa vznáša a točí, kým ju nechytíš – potom už padá ako ostatné
 // (kam presne, sa určí v prvom snímku podľa polohy hlavy – placeStart)
 const orange = addCube(0.2, 0xff8800, new THREE.Vector3(0, 1.4, -1), true);
 
@@ -146,7 +173,12 @@ function physics(dt) {
       tmpQ.setFromAxisAngle(tmpQ_axis.copy(c.spin).normalize(), c.spin.length() * dt);
       m.quaternion.premultiply(tmpQ);
     }
-    if (c.grounded) {                                // leží na niečom: trenie a uloženie na stenu
+    if (c.grounded && c.ball) {                      // lopta sa kotúľa: točí sa podľa rýchlosti
+      const slow = Math.exp(-BALL_ROLL * dt);
+      c.vel.x *= slow; c.vel.z *= slow;
+      if (Math.hypot(c.vel.x, c.vel.z) < 0.02) { c.vel.x = 0; c.vel.z = 0; }
+      c.spin.crossVectors(up, c.vel).divideScalar(c.half);   // valí sa bez šmyku
+    } else if (c.grounded) {                         // kocka leží: trenie a uloženie na stenu
       const slow = Math.exp(-FRICTION * dt);
       c.vel.x *= slow; c.vel.z *= slow; c.spin.multiplyScalar(slow);
       settleFlat(c, dt);
@@ -161,8 +193,9 @@ function contact(c, n, depth) {
   c.mesh.position.addScaledVector(n, depth);
   const vn = c.vel.dot(n);
   if (vn < 0) {
-    c.vel.addScaledVector(n, -vn * (1 + BOUNCE));
-    if (-vn * BOUNCE < 0.3) c.vel.addScaledVector(n, -c.vel.dot(n));   // malé poskakovanie utlmí
+    const bounce = c.ball ? BALL_BOUNCE : BOUNCE;
+    c.vel.addScaledVector(n, -vn * (1 + bounce));
+    if (-vn * bounce < 0.3) c.vel.addScaledVector(n, -c.vel.dot(n));   // malé poskakovanie utlmí
   }
   if (n.y > 0.7) c.grounded = true;                  // povrch mieri hore = leží na ňom
 }
@@ -279,9 +312,9 @@ const help = makePanel(0.16, 0.11, 512, (g, w, h) => {
   roundRect(g, 0, 0, w, h, 24, 'rgba(20, 30, 50, 0.85)');
   g.fillStyle = '#fff';
   g.font = 'bold 34px sans-serif';
-  g.fillText(`Kocky: ${cubes.length}   ·   Izba: ${ROOM_MODES[room.mode]}`, 24, 50);
+  g.fillText(`${shape === 'ball' ? 'Lopty' : 'Kocky'} · spolu ${cubes.length} · Izba: ${ROOM_MODES[room.mode]}`, 24, 50);
   g.font = '28px sans-serif';
-  const lines = ['Spúšť – nová kocka', 'Bočné tlačidlo – chyť / hoď',
+  const lines = [`Spúšť – nová ${shape === 'ball' ? 'lopta' : 'kocka'}`, 'Bočné tlačidlo – chyť / hoď',
                  'A / X na zemi – tu je podlaha', 'Y – menu'];
   lines.forEach((t, i) => g.fillText(t, 24, 100 + i * 50));
   g.fillStyle = '#9cf';
@@ -292,14 +325,15 @@ help.mesh.position.set(0, 0.07, 0.06);
 help.mesh.rotation.x = -Math.PI / 4;
 
 // menu: otvorí sa 0,8 m pred tebou, kým je otvorené, kocky stoja
-const MENU_ITEMS = [['Pokračovať', 'resume'], ['Izba: …', 'room'], ['Izby: …', 'rooms'],
+const MENU_ITEMS = [['Pokračovať', 'resume'], ['Tvar: …', 'shape'], ['Izba: …', 'room'], ['Izby: …', 'rooms'],
                     ['Nastaviť izbu', 'capture'],
-                    ['Zmazať kocky', 'clear'], ['Koniec', 'quit']];
+                    ['Zmazať všetko', 'clear'], ['Koniec', 'quit']];
 const menuLabel = (label, action) =>
   action === 'room' ? `Izba: ${ROOM_MODES[room.mode]}` :
-  action === 'rooms' ? `Izby: ${room.onlyHere ? 'len táto' : 'všetky'}` : label;
+  action === 'rooms' ? `Izby: ${room.onlyHere ? 'len táto' : 'všetky'}` :
+  action === 'shape' ? `Tvar: ${shape === 'ball' ? 'lopty' : 'kocky'}` : label;
 const menu = { open: false, hover: -1 };
-menu.panel = makePanel(0.5, 0.7, 640, (g, w, h) => {
+menu.panel = makePanel(0.5, 0.8, 640, (g, w, h) => {
   g.clearRect(0, 0, w, h);
   roundRect(g, 0, 0, w, h, 30, 'rgba(20, 30, 50, 0.9)');
   g.fillStyle = '#fff';
@@ -316,7 +350,7 @@ menu.panel = makePanel(0.5, 0.7, 640, (g, w, h) => {
   g.textAlign = 'left';
 });
 function itemRect(i, w, h) {                         // kde je položka i (v pixeloch canvasu)
-  return { x: w * 0.1, y: h * 0.15 + i * h * 0.14, w: w * 0.8, h: h * 0.115 };
+  return { x: w * 0.1, y: h * 0.13 + i * h * 0.123, w: w * 0.8, h: h * 0.1 };
 }
 menu.panel.mesh.visible = false;
 scene.add(menu.panel.mesh);
@@ -364,6 +398,7 @@ function menuClick(hand) {
   if (action === 'resume') closeMenu();
   if (action === 'room') room.mode = (room.mode + 1) % ROOM_MODES.length;   // menu ostane otvorené
   if (action === 'rooms') room.onlyHere = !room.onlyHere;
+  if (action === 'shape') shape = shape === 'ball' ? 'cube' : 'ball';
   if (action === 'capture') {                        // spustí Space Setup Questu (raz za sedenie)
     const session = renderer.xr.getSession();
     if (session.initiateRoomCapture) session.initiateRoomCapture().catch(() => {});
@@ -394,7 +429,7 @@ function updateMenu() {
     if (i >= 0) hover = i;
   }
   menu.hover = hover;
-  menu.panel.refresh(`${hover} ${room.mode} ${room.onlyHere}`);
+  menu.panel.refresh(`${hover} ${room.mode} ${room.onlyHere} ${shape}`);
 }
 
 // ------------------------------------------------------------ izba zo Space Setupu
@@ -625,7 +660,7 @@ function nearestCube(hand) {
   let best = null, bestD = Infinity;
   for (const c of cubes) {
     if (c.heldBy) continue;
-    const d = c.mesh.position.distanceTo(p) - c.half * 1.3;   // od povrchu, nie od stredu
+    const d = c.mesh.position.distanceTo(p) - c.half * (c.ball ? 1 : 1.3);   // od povrchu, nie od stredu
     if (d < GRAB_REACH && d < bestD) { bestD = d; best = c; }
   }
   return best;
@@ -736,7 +771,7 @@ renderer.setAnimationLoop((time, frame) => {
   for (const hand of hands) remember(hand, t);
   if (menu.open) updateMenu();
   else { physics(dt); highlight(); }
-  help.refresh(`${cubes.length} ${room.mode} ${room.planes.size} ${room.meshes.size}`);
+  help.refresh(`${cubes.length} ${shape} ${room.mode} ${room.planes.size} ${room.meshes.size}`);
   renderer.render(scene, camera);                    // pre obe oči to urobí three.js
   // poloha hlavy je v kamere až po prvom vykreslení v AR
   if (renderer.xr.isPresenting && !started && camera.position.lengthSq() > 0) placeStart();
