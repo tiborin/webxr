@@ -16,8 +16,9 @@
     three.js  – knižnica na 3D v prehliadači (scéna, kamera, kocky, svetlo)
     WebXR     – rozhranie prehliadača pre VR/AR okuliare; three.js ho obsluhuje za nás
     tlačidlo  – spustí sedenie 'immersive-ar' = 3D cez obraz z kamier okuliarov
-    fyzika    – vlastná, jednoduchá: gravitácia, odraz od podlahy (y = 0 je skutočná podlaha,
-                Quest ju pozná z nastavenia hranice), trenie, kocky sa od seba odtláčajú
+    fyzika    – vlastná, jednoduchá: gravitácia, odraz od podlahy, stien, stropu a nábytku
+                zo Space Setupu (kocka = guľa s polomerom polovice hrany), trenie, kocky sa od seba
+                odtláčajú
 -->
 <html lang="sk">
 <head>
@@ -35,7 +36,7 @@
 </head>
 <body>
 <p><a href="../" style="color:#9cf">← späť na zoznam</a></p>
-<p>Kocky v zmiešanej realite. Otvor túto stránku v prehliadači v Queste a stlač tlačidlo dole. <small>(verzia 8)</small></p>
+<p>Kocky v zmiešanej realite. Otvor túto stránku v prehliadači v Queste a stlač tlačidlo dole. <small>(verzia 9)</small></p>
 <script type="module">
 import * as THREE from 'three';
 
@@ -63,7 +64,7 @@ document.body.appendChild(renderer.domElement);
 // tlačidlo „START AR“ – spustí sedenie 'immersive-ar' (passthrough) so skutočnou podlahou.
 // (Hotové ARButton z three.js nepoužívame: natvrdo zapína 'local', kde y = 0 je výška hlavy.)
 const button = document.createElement('button');
-button.textContent = 'START AR (v8)';
+button.textContent = 'START AR (v9)';
 button.style.cssText = 'position:absolute; bottom:20px; left:50%; transform:translateX(-50%);' +
                        'padding:16px 32px; font-size:20px; border-radius:8px;';
 document.body.appendChild(button);
@@ -129,24 +130,78 @@ function physics(dt) {
     if (c.heldBy) continue;                          // v ruke ju vedie ruka
     if (c.floating) { m.rotation.x += 0.6 * dt; m.rotation.y += 0.9 * dt; continue; }
 
-    c.vel.y -= GRAVITY * dt;                         // gravitácia
-    m.position.addScaledVector(c.vel, dt);           // pohyb
+    // rýchla kocka by za jeden snímok preletela cez stenu – snímok rozdelíme na menšie kroky,
+    // v každom sa pohne najviac o polovicu svojej veľkosti
+    const steps = Math.min(8, Math.max(1, Math.ceil(c.vel.length() * dt / c.half)));
+    const h = dt / steps;
+    c.grounded = false;
+    for (let i = 0; i < steps; i++) {
+      c.vel.y -= GRAVITY * h;                        // gravitácia
+      m.position.addScaledVector(c.vel, h);          // pohyb
+      // podlaha (z izby, odhadu alebo A / X) – pre istotu, aj keby Quest izbu neposlal
+      if (m.position.y < floorY + c.half) contact(c, up, floorY + c.half - m.position.y);
+      collideRoom(c);                                // steny, strop, stôl, gauč…
+    }
     if (c.spin.lengthSq() > 1e-6) {                  // otáčanie podľa spin (rad/s okolo osi)
       tmpQ.setFromAxisAngle(tmpQ_axis.copy(c.spin).normalize(), c.spin.length() * dt);
       m.quaternion.premultiply(tmpQ);
     }
-
-    // podlaha: kocku berieme ako guľu s polomerom half (jednoduché a stačí to)
-    if (m.position.y < floorY + c.half) {
-      m.position.y = floorY + c.half;
-      if (c.vel.y < 0) c.vel.y = -c.vel.y * BOUNCE;
-      if (c.vel.y < 0.3) c.vel.y = 0;                // malé poskakovanie utlmí
-      const slow = Math.exp(-FRICTION * dt);         // trenie na zemi
+    if (c.grounded) {                                // leží na niečom: trenie a uloženie na stenu
+      const slow = Math.exp(-FRICTION * dt);
       c.vel.x *= slow; c.vel.z *= slow; c.spin.multiplyScalar(slow);
       settleFlat(c, dt);
     }
   }
   pushApart();
+}
+
+// Náraz: kocku vysunieme von o hĺbku prieniku po kolmici n (jednotkový vektor vo svete)
+// a odrazíme rýchlosť: zložka proti povrchu sa otočí a zmenší na BOUNCE.
+function contact(c, n, depth) {
+  c.mesh.position.addScaledVector(n, depth);
+  const vn = c.vel.dot(n);
+  if (vn < 0) {
+    c.vel.addScaledVector(n, -vn * (1 + BOUNCE));
+    if (-vn * BOUNCE < 0.3) c.vel.addScaledVector(n, -c.vel.dot(n));   // malé poskakovanie utlmí
+  }
+  if (n.y > 0.7) c.grounded = true;                  // povrch mieri hore = leží na ňom
+}
+
+// Zrážky s izbou: roviny (stena, strop, podlaha, doska stola) a krabice nábytku.
+// Pracujeme v priestore danej veci (cez inverznú maticu), tam je to jednoduché.
+const local = new THREE.Vector3(), closest = new THREE.Vector3(), normal = new THREE.Vector3();
+function collideRoom(c) {
+  const r = c.half;
+  for (const item of room.planes.values()) {
+    if (!item.inv) continue;
+    local.copy(c.mesh.position).applyMatrix4(item.inv);   // rovina = y 0, kolmica = os y
+    if (Math.abs(local.y) >= r || !insidePoly(local.x, local.z, item.localPoly)) continue;
+    const side = local.y >= 0 ? 1 : -1;              // z ktorej strany kocka prišla
+    normal.set(0, side, 0).transformDirection(item.group.matrix);
+    contact(c, normal, r - Math.abs(local.y));
+  }
+  for (const item of room.meshes.values()) {
+    if (!item.inv || item.isRoom) continue;          // sken izby nie (tvar pre fyziku je príliš zložitý)
+    local.copy(c.mesh.position).applyMatrix4(item.inv);
+    closest.copy(local).clamp(item.localBox.min, item.localBox.max);   // najbližší bod krabice
+    const d = local.distanceTo(closest);
+    if (d >= r) continue;
+    let depth;
+    if (d > 1e-6) {                                  // stred mimo krabice: von smerom od nej
+      normal.subVectors(local, closest).divideScalar(d);
+      depth = r - d;
+    } else {                                         // stred v krabici: von najbližšou stenou
+      const b = item.localBox, out = [
+        [local.x - b.min.x, -1, 0, 0], [b.max.x - local.x, 1, 0, 0],
+        [local.y - b.min.y, 0, -1, 0], [b.max.y - local.y, 0, 1, 0],
+        [local.z - b.min.z, 0, 0, -1], [b.max.z - local.z, 0, 0, 1]];
+      const [dist, x, y, z] = out.reduce((a, o) => (o[0] < a[0] ? o : a));
+      normal.set(x, y, z);
+      depth = dist + r;
+    }
+    normal.transformDirection(item.group.matrix);
+    contact(c, normal, depth);
+  }
 }
 
 // Na zemi sa kocka pomaly „položí“ na stenu: os, ktorá najviac mieri hore, natočí presne hore.
@@ -473,6 +528,7 @@ function sync(found, store, build, spaceOf, isMesh, frame, ref) {
     item.center = item.localCenter.clone().applyMatrix4(mat);
     if (item.localPoly) item.poly = item.localPoly.map(p => p.clone().applyMatrix4(mat));
     if (item.isRoom) item.box = item.localBox.clone().applyMatrix4(mat);
+    item.inv = mat.clone().invert();                 // svet -> priestor tejto veci (pre zrážky)
   }
 }
 
