@@ -6,6 +6,8 @@
     spúšť          pridá kocku do ruky – pustí sa a padá
     bočné tlačidlo chytí kocku, ktorej sa dotýkaš (svieti); pustíš = hodíš ju
     A alebo X      polož ovládač na zem a stlač – tam bude podlaha (ak kocky padajú zle)
+    Y              menu (Pokračovať / Zmazať kocky / Koniec) – mier ovládačom a stlač spúšť
+  Nápoveda je na ľavej ruke.
 
   Ako to funguje:
     three.js  – knižnica na 3D v prehliadači (scéna, kamera, kocky, svetlo)
@@ -29,7 +31,7 @@
   </script>
 </head>
 <body>
-<p>Otvor túto stránku v prehliadači v Queste a stlač tlačidlo dole. <small>(verzia 4)</small></p>
+<p>Otvor túto stránku v prehliadači v Queste a stlač tlačidlo dole. <small>(verzia 5)</small></p>
 <script type="module">
 import * as THREE from 'three';
 
@@ -57,7 +59,7 @@ document.body.appendChild(renderer.domElement);
 // tlačidlo „START AR“ – spustí sedenie 'immersive-ar' (passthrough) so skutočnou podlahou.
 // (Hotové ARButton z three.js nepoužívame: natvrdo zapína 'local', kde y = 0 je výška hlavy.)
 const button = document.createElement('button');
-button.textContent = 'START AR (v4)';
+button.textContent = 'START AR (v5)';
 button.style.cssText = 'position:absolute; bottom:20px; left:50%; transform:translateX(-50%);' +
                        'padding:16px 32px; font-size:20px; border-radius:8px;';
 document.body.appendChild(button);
@@ -182,27 +184,177 @@ function pushApart() {
   }
 }
 
+// ------------------------------------------------------------ panely s textom
+// Text sa nakreslí do obyčajného 2D <canvas> a ten sa ako textúra nalepí na plochý obdĺžnik v 3D.
+function makePanel(width, height, pxWidth, draw) {
+  const canvas = document.createElement('canvas');
+  canvas.width = pxWidth;
+  canvas.height = Math.round(pxWidth * height / width);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(width, height),
+                              new THREE.MeshBasicMaterial({ map: texture, transparent: true }));
+  const panel = { mesh, canvas, key: null,
+    refresh(key) {                                   // prekreslí, len keď sa obsah zmenil
+      if (key === panel.key) return;
+      panel.key = key;
+      draw(canvas.getContext('2d'), canvas.width, canvas.height);
+      texture.needsUpdate = true;
+    } };
+  return panel;
+}
+
+function roundRect(g, x, y, w, h, r, fill) {
+  g.fillStyle = fill;
+  g.beginPath();
+  g.roundRect(x, y, w, h, r);
+  g.fill();
+}
+
+// nápoveda na ľavej ruke: nad chrbtom ruky, sklopená k tebe
+const help = makePanel(0.16, 0.10, 512, (g, w, h) => {
+  g.clearRect(0, 0, w, h);
+  roundRect(g, 0, 0, w, h, 24, 'rgba(20, 30, 50, 0.85)');
+  g.fillStyle = '#fff';
+  g.font = 'bold 34px sans-serif';
+  g.fillText(`Kocky: ${cubes.length}`, 24, 50);
+  g.font = '28px sans-serif';
+  const lines = ['Spúšť – nová kocka', 'Bočné tlačidlo – chyť / hoď',
+                 'A / X na zemi – tu je podlaha', 'Y – menu'];
+  lines.forEach((t, i) => g.fillText(t, 24, 100 + i * 50));
+});
+help.mesh.position.set(0, 0.07, 0.06);
+help.mesh.rotation.x = -Math.PI / 4;
+
+// menu: otvorí sa 0,8 m pred tebou, kým je otvorené, kocky stoja
+const MENU_ITEMS = [['Pokračovať', 'resume'], ['Zmazať kocky', 'clear'], ['Koniec', 'quit']];
+const menu = { open: false, hover: -1 };
+menu.panel = makePanel(0.5, 0.42, 640, (g, w, h) => {
+  g.clearRect(0, 0, w, h);
+  roundRect(g, 0, 0, w, h, 30, 'rgba(20, 30, 50, 0.9)');
+  g.fillStyle = '#fff';
+  g.font = 'bold 48px sans-serif';
+  g.textAlign = 'center';
+  g.fillText('Menu', w / 2, 70);
+  MENU_ITEMS.forEach(([label], i) => {
+    const r = itemRect(i, w, h);
+    roundRect(g, r.x, r.y, r.w, r.h, 18, i === menu.hover ? '#3a8ee6' : 'rgba(255,255,255,0.12)');
+    g.fillStyle = '#fff';
+    g.font = '40px sans-serif';
+    g.fillText(label, w / 2, r.y + r.h / 2 + 14);
+  });
+  g.textAlign = 'left';
+});
+function itemRect(i, w, h) {                         // kde je položka i (v pixeloch canvasu)
+  return { x: w * 0.1, y: h * 0.25 + i * h * 0.24, w: w * 0.8, h: h * 0.19 };
+}
+menu.panel.mesh.visible = false;
+scene.add(menu.panel.mesh);
+
+function openMenu() {
+  const head = camera.position;
+  const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+  fwd.y = 0;
+  fwd.normalize();
+  menu.panel.mesh.position.copy(head).addScaledVector(fwd, 0.8);
+  menu.panel.mesh.position.y -= 0.1;
+  menu.panel.mesh.lookAt(head.x, menu.panel.mesh.position.y, head.z);   // natočené k tebe
+  menu.panel.mesh.visible = true;
+  menu.open = true;
+  for (const hand of hands) { drop(hand); hand.laser.visible = true; }
+}
+
+function closeMenu() {
+  menu.open = false;
+  menu.panel.mesh.visible = false;
+  for (const hand of hands) hand.laser.visible = false;
+}
+
+// na ktorú položku mieri ovládač (-1 = na žiadnu)
+const raycaster = new THREE.Raycaster();
+function pointedItem(hand) {
+  const c = hand.controller;
+  raycaster.ray.origin.setFromMatrixPosition(c.matrixWorld);
+  raycaster.ray.direction.set(0, 0, -1).transformDirection(c.matrixWorld);
+  const hit = raycaster.intersectObject(menu.panel.mesh)[0];
+  if (!hit) return -1;
+  const { width: w, height: h } = menu.panel.canvas;
+  const x = hit.uv.x * w, y = (1 - hit.uv.y) * h;
+  return MENU_ITEMS.findIndex((_, i) => {
+    const r = itemRect(i, w, h);
+    return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+  });
+}
+
+function menuClick(hand) {
+  const i = pointedItem(hand);
+  if (i < 0) return;
+  buzz(hand, 0.5, 40);
+  const action = MENU_ITEMS[i][1];
+  if (action === 'resume') closeMenu();
+  if (action === 'clear') { clearCubes(); closeMenu(); }
+  if (action === 'quit') { closeMenu(); renderer.xr.getSession().end(); }
+}
+
+function clearCubes() {
+  for (const c of cubes.splice(0)) scene.remove(c.mesh);
+}
+
+// Y = tlačidlo 5 na ľavom ovládači (na pravom je to B, to necháme tak)
+let yWas = false;
+function menuButton() {
+  const left = hands.find(h => h.side === 'left');
+  const b = left && left.gamepad && left.gamepad.buttons[5];
+  const pressed = !!(b && b.pressed);
+  if (pressed && !yWas) menu.open ? closeMenu() : openMenu();
+  yWas = pressed;
+}
+
+function updateMenu() {
+  let hover = -1;
+  for (const hand of hands) {
+    const i = pointedItem(hand);
+    if (i >= 0) hover = i;
+  }
+  menu.hover = hover;
+  menu.panel.refresh(hover);
+}
+
 // ------------------------------------------------------------ ovládače
 // getController(0) a (1) sú dva ovládače – ktorý je ľavý a ktorý pravý, určí Quest sám.
 // Každý si pamätá posledné polohy (pre rýchlosť hodu) a kocku, ktorú drží.
 const hands = [];
 for (const i of [0, 1]) {
   const controller = renderer.xr.getController(i);
-  const hand = { controller, held: null, history: [], gamepad: null };
+  const grip = renderer.xr.getControllerGrip(i);     // poloha samotného ovládača (pre nápovedu)
+  const hand = { controller, grip, held: null, history: [], gamepad: null, side: '' };
   hands.push(hand);
-  controller.addEventListener('connected', e => { hand.gamepad = e.data.gamepad; });
+  controller.addEventListener('connected', e => {
+    hand.gamepad = e.data.gamepad;
+    hand.side = e.data.handedness;                   // 'left' alebo 'right'
+    if (hand.side === 'left') grip.add(help.mesh);   // nápoveda na ľavú ruku
+  });
   controller.addEventListener('disconnected', () => { hand.gamepad = null; drop(hand); });
 
-  // spúšť: nová kocka v ruke, hneď padá
+  // laser na mierenie v menu (čiara 3 m dopredu z ovládača), vidno ho len pri otvorenom menu
+  hand.laser = new THREE.Line(
+    new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, -3)]),
+    new THREE.LineBasicMaterial({ color: 0x66ccff }));
+  hand.laser.visible = false;
+  controller.add(hand.laser);
+
+  // spúšť: v menu vyberie položku, inak nová kocka v ruke, hneď padá
   controller.addEventListener('select', () => {
+    if (menu.open) { menuClick(hand); return; }
     const c = addCube(0.08, Math.random() * 0xffffff, controller.position);
     c.mesh.quaternion.copy(controller.quaternion);
     c.vel.copy(handVelocity(hand));                  // ak práve hýbeš rukou, letí s ňou
   });
   // bočné tlačidlo: chyť / pusť
-  controller.addEventListener('squeezestart', () => grab(hand));
+  controller.addEventListener('squeezestart', () => { if (!menu.open) grab(hand); });
   controller.addEventListener('squeezeend', () => drop(hand));
   scene.add(controller);
+  scene.add(grip);
 }
 
 function nearestCube(hand) {
@@ -314,11 +466,12 @@ const clock = new THREE.Clock();
 renderer.setAnimationLoop(() => {
   const dt = Math.min(clock.getDelta(), 0.05);
   const t = clock.elapsedTime;
-  if (renderer.xr.isPresenting) floorButton();
-  else started = false;
+  if (renderer.xr.isPresenting) { menuButton(); if (!menu.open) floorButton(); }
+  else { started = false; if (menu.open) closeMenu(); }
   for (const hand of hands) remember(hand, t);
-  physics(dt);
-  highlight();
+  if (menu.open) updateMenu();
+  else { physics(dt); highlight(); }
+  help.refresh(cubes.length);
   renderer.render(scene, camera);                    // pre obe oči to urobí three.js
   // poloha hlavy je v kamere až po prvom vykreslení v AR
   if (renderer.xr.isPresenting && !started && camera.position.lengthSq() > 0) placeStart();
