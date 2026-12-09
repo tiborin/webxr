@@ -6,7 +6,8 @@
     spúšť          pridá kocku do ruky – pustí sa a padá
     bočné tlačidlo chytí kocku, ktorej sa dotýkaš (svieti); pustíš = hodíš ju
     A alebo X      polož ovládač na zem a stlač – tam bude podlaha (ak kocky padajú zle)
-    Y              menu (Pokračovať / Tvar / Izba / Izby / Nastaviť izbu / Zmazať všetko / Koniec)
+    Y              menu (Pokračovať / Tvar / Izba / Izby / Zakrývanie / Nastaviť izbu / Zmazať všetko / Koniec)
+  Zakrývanie: hĺbkový senzor Questu – lopta za gaučom alebo za rukou sa schová (three.js to robí sám).
   Tvar: lopty (kotúľajú sa, viac skáču) alebo kocky – platí pre nové, staré ostanú.
                    – mier ovládačom a stlač spúšť
   Izba: Quest pozná steny, podlahu a nábytok zo Space Setupu a z naskenovanej siete izby.
@@ -68,19 +69,22 @@ document.body.appendChild(renderer.domElement);
 // tlačidlo „START AR“ – spustí sedenie 'immersive-ar' (passthrough) so skutočnou podlahou.
 // (Hotové ARButton z three.js nepoužívame: natvrdo zapína 'local', kde y = 0 je výška hlavy.)
 const button = document.createElement('button');
-button.textContent = 'START AR (v10)';
+button.textContent = 'START AR (v11)';
 button.style.cssText = 'position:absolute; bottom:20px; left:50%; transform:translateX(-50%);' +
                        'padding:16px 32px; font-size:20px; border-radius:8px;';
 document.body.appendChild(button);
 button.onclick = async () => {
   const current = renderer.xr.getSession();
   if (current) { current.end(); return; }
+  // údaje o izbe (Quest sa opýta na povolenie) + hĺbkový obraz na zakrývanie
+  const base = { requiredFeatures: ['local-floor'], optionalFeatures: ['plane-detection', 'mesh-detection'] };
+  const depth = { ...base, optionalFeatures: [...base.optionalFeatures, 'depth-sensing'],
+                  depthSensing: { usagePreference: ['gpu-optimized'],
+                                  dataFormatPreference: ['luminance-alpha', 'float32'] } };
   try {
-    const session = await navigator.xr.requestSession('immersive-ar',
-                                                      { requiredFeatures: ['local-floor'],
-                                                        // údaje o izbe (Quest sa opýta na povolenie)
-                                                        optionalFeatures: ['plane-detection',
-                                                                           'mesh-detection'] });
+    let session;
+    try { session = await navigator.xr.requestSession('immersive-ar', depth); }
+    catch (e) { session = await navigator.xr.requestSession('immersive-ar', base); }   // bez hĺbky
     await renderer.xr.setSession(session);
     button.textContent = 'STOP AR';
     session.addEventListener('end', () => { button.textContent = 'START AR'; });
@@ -288,7 +292,8 @@ function makePanel(width, height, pxWidth, draw) {
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
   const mesh = new THREE.Mesh(new THREE.PlaneGeometry(width, height),
-                              new THREE.MeshBasicMaterial({ map: texture, transparent: true }));
+                              new THREE.MeshBasicMaterial({ map: texture, transparent: true, depthTest: false }));
+  mesh.renderOrder = 10;                             // navrchu – zakrývanie ich neschová
   const panel = { mesh, canvas, key: null,
     refresh(key) {                                   // prekreslí, len keď sa obsah zmenil
       if (key === panel.key) return;
@@ -319,19 +324,20 @@ const help = makePanel(0.16, 0.11, 512, (g, w, h) => {
   lines.forEach((t, i) => g.fillText(t, 24, 100 + i * 50));
   g.fillStyle = '#9cf';
   g.font = '24px sans-serif';
-  g.fillText(`Quest poslal: ${room.planes.size} plôch, ${room.meshes.size} sietí`, 24, h - 18);
+  g.fillText(`Quest poslal: ${room.planes.size} plôch, ${room.meshes.size} sietí · zakrývanie: ${occlusionText()}`, 24, h - 18);
 });
 help.mesh.position.set(0, 0.07, 0.06);
 help.mesh.rotation.x = -Math.PI / 4;
 
 // menu: otvorí sa 0,8 m pred tebou, kým je otvorené, kocky stoja
 const MENU_ITEMS = [['Pokračovať', 'resume'], ['Tvar: …', 'shape'], ['Izba: …', 'room'], ['Izby: …', 'rooms'],
-                    ['Nastaviť izbu', 'capture'],
+                    ['Zakrývanie: …', 'occlusion'], ['Nastaviť izbu', 'capture'],
                     ['Zmazať všetko', 'clear'], ['Koniec', 'quit']];
 const menuLabel = (label, action) =>
   action === 'room' ? `Izba: ${ROOM_MODES[room.mode]}` :
   action === 'rooms' ? `Izby: ${room.onlyHere ? 'len táto' : 'všetky'}` :
-  action === 'shape' ? `Tvar: ${shape === 'ball' ? 'lopty' : 'kocky'}` : label;
+  action === 'shape' ? `Tvar: ${shape === 'ball' ? 'lopty' : 'kocky'}` :
+  action === 'occlusion' ? `Zakrývanie: ${occlusionText()}` : label;
 const menu = { open: false, hover: -1 };
 menu.panel = makePanel(0.5, 0.8, 640, (g, w, h) => {
   g.clearRect(0, 0, w, h);
@@ -350,7 +356,7 @@ menu.panel = makePanel(0.5, 0.8, 640, (g, w, h) => {
   g.textAlign = 'left';
 });
 function itemRect(i, w, h) {                         // kde je položka i (v pixeloch canvasu)
-  return { x: w * 0.1, y: h * 0.13 + i * h * 0.123, w: w * 0.8, h: h * 0.1 };
+  return { x: w * 0.1, y: h * 0.12 + i * h * 0.108, w: w * 0.8, h: h * 0.09 };
 }
 menu.panel.mesh.visible = false;
 scene.add(menu.panel.mesh);
@@ -399,6 +405,7 @@ function menuClick(hand) {
   if (action === 'room') room.mode = (room.mode + 1) % ROOM_MODES.length;   // menu ostane otvorené
   if (action === 'rooms') room.onlyHere = !room.onlyHere;
   if (action === 'shape') shape = shape === 'ball' ? 'cube' : 'ball';
+  if (action === 'occlusion') occlusion.on = !occlusion.on;
   if (action === 'capture') {                        // spustí Space Setup Questu (raz za sedenie)
     const session = renderer.xr.getSession();
     if (session.initiateRoomCapture) session.initiateRoomCapture().catch(() => {});
@@ -429,7 +436,7 @@ function updateMenu() {
     if (i >= 0) hover = i;
   }
   menu.hover = hover;
-  menu.panel.refresh(`${hover} ${room.mode} ${room.onlyHere} ${shape}`);
+  menu.panel.refresh(`${hover} ${room.mode} ${room.onlyHere} ${shape} ${occlusionText()}`);
 }
 
 // ------------------------------------------------------------ izba zo Space Setupu
@@ -760,6 +767,23 @@ function floorButton() {
   });
 }
 
+// ------------------------------------------------------------ zakrývanie (hĺbkový senzor)
+// Keď Quest pošle hĺbkový obraz, three.js pred scénou nakreslí neviditeľnú plochu, ktorá do
+// hĺbkového buffera zapíše vzdialenosť skutočných vecí. Lopta za nimi potom neprejde testom hĺbky.
+// My ju len necháme nekresliť farbu a v menu ju vypíname (visible = false).
+const occlusion = { on: true };
+function occlusionText() {
+  if (!renderer.xr.isPresenting) return occlusion.on ? 'zap' : 'vyp';
+  if (!renderer.xr.hasDepthSensing()) return 'nejde';
+  return occlusion.on ? 'zap' : 'vyp';
+}
+function updateOcclusion() {
+  const mesh = renderer.xr.isPresenting && renderer.xr.getDepthSensingMesh();
+  if (!mesh) return;
+  mesh.material.colorWrite = false;                  // len hĺbka, žiadna farba
+  mesh.visible = occlusion.on;
+}
+
 // ------------------------------------------------------------ slučka (každý snímok)
 const clock = new THREE.Clock();
 renderer.setAnimationLoop((time, frame) => {
@@ -771,7 +795,8 @@ renderer.setAnimationLoop((time, frame) => {
   for (const hand of hands) remember(hand, t);
   if (menu.open) updateMenu();
   else { physics(dt); highlight(); }
-  help.refresh(`${cubes.length} ${shape} ${room.mode} ${room.planes.size} ${room.meshes.size}`);
+  help.refresh(`${cubes.length} ${shape} ${room.mode} ${room.planes.size} ${room.meshes.size} ${occlusionText()}`);
+  updateOcclusion();
   renderer.render(scene, camera);                    // pre obe oči to urobí three.js
   // poloha hlavy je v kamere až po prvom vykreslení v AR
   if (renderer.xr.isPresenting && !started && camera.position.lengthSq() > 0) placeStart();
