@@ -1,13 +1,17 @@
 <!DOCTYPE html>
 <!--
-  WebXR v zmiešanej realite – najmenší príklad.
+  WebXR v zmiešanej realite – kocky, ktoré padajú na skutočnú podlahu a dajú sa hádzať.
   Otvor v prehliadači v Queste, stlač „START AR“: uvidíš svoju izbu (passthrough)
-  a pred sebou točiacu sa kocku. Spúšť na ovládači pridá kocku tam, kde máš ruku.
+  a pred sebou točiacu sa kocku.
+    spúšť          pridá kocku do ruky – pustí sa a padá
+    bočné tlačidlo chytí kocku, ktorej sa dotýkaš (svieti); pustíš = hodíš ju
 
   Ako to funguje:
     three.js  – knižnica na 3D v prehliadači (scéna, kamera, kocky, svetlo)
     WebXR     – rozhranie prehliadača pre VR/AR okuliare; three.js ho obsluhuje za nás
     ARButton  – tlačidlo, ktoré spustí sedenie 'immersive-ar' = 3D cez obraz z kamier okuliarov
+    fyzika    – vlastná, jednoduchá: gravitácia, odraz od podlahy (y = 0 je skutočná podlaha,
+                Quest ju pozná z nastavenia hranice), trenie, kocky sa od seba odtláčajú
 -->
 <html lang="sk">
 <head>
@@ -29,10 +33,18 @@
 import * as THREE from 'three';
 import { ARButton } from 'three/addons/webxr/ARButton.js';
 
+// ------------------------------------------------------------ nastavenia fyziky
+const GRAVITY = 9.81;        // m/s², ako naozaj
+const BOUNCE = 0.45;         // koľko rýchlosti ostane po odraze od podlahy (0 = žiadny odraz)
+const FRICTION = 4.0;        // ako rýchlo sa kocka na zemi zastaví
+const GRAB_REACH = 0.06;     // ako ďaleko od povrchu kocky ju ešte chytíš (m)
+const THROW_WINDOW = 0.08;   // z pohybu ruky za posledných 0,08 s sa vypočíta rýchlosť hodu
+const MAX_CUBES = 60;        // najstaršie kocky nad tento počet zmiznú
+
 // 1. renderer: alpha = priehľadné pozadie, aby bolo vidieť izbu za 3D vecami
 const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
 renderer.setSize(window.innerWidth, window.innerHeight);
-renderer.xr.enabled = true;                         // zapne WebXR
+renderer.xr.enabled = true;                         // zapne WebXR (y = 0 je podlaha izby)
 document.body.appendChild(renderer.domElement);
 document.body.appendChild(ARButton.createButton(renderer));   // tlačidlo „START AR“
 
@@ -40,34 +52,216 @@ document.body.appendChild(ARButton.createButton(renderer));   // tlačidlo „ST
 const scene = new THREE.Scene();                    // bez pozadia = passthrough
 const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.01, 20);
 
-// 3. svetlo, aby kocky neboli ploché
-scene.add(new THREE.HemisphereLight(0xffffff, 0x444466, 2.5));
+// 3. svetlo zhora + jemné zo strany, aby kocky neboli ploché
+scene.add(new THREE.HemisphereLight(0xffffff, 0x444466, 2.0));
+const sun = new THREE.DirectionalLight(0xffffff, 1.5);
+sun.position.set(1, 3, 2);
+scene.add(sun);
 
-// 4. točiaca sa kocka 20 cm, 1 m pred tebou vo výške očí (súradnice v metroch)
-const cube = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.2, 0.2),
-                            new THREE.MeshStandardMaterial({ color: 0xff8800 }));
-cube.position.set(0, 1.4, -1);
-scene.add(cube);
+// ------------------------------------------------------------ kocky
+// Každá kocka si pamätá rýchlosť (vel), otáčanie (spin) a polovicu veľkosti (half).
+const cubes = [];
 
-// 5. ovládače: spúšť („select“) pridá malú kocku náhodnej farby na miesto ruky.
-//    getController(0) a (1) sú dva ovládače – ktorý je ľavý a ktorý pravý, určí Quest sám.
+function addCube(size, color, position, floating = false) {
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(size, size, size),
+                              new THREE.MeshStandardMaterial({ color, roughness: 0.5 }));
+  mesh.position.copy(position);
+  scene.add(mesh);
+  const cube = { mesh, half: size / 2, vel: new THREE.Vector3(), spin: new THREE.Vector3(),
+                 floating, heldBy: null };
+  cubes.push(cube);
+  if (cubes.length > MAX_CUBES) {                   // príliš veľa – zmaž najstaršiu (nie držanú)
+    const i = cubes.findIndex(c => !c.heldBy && c !== cube);
+    if (i >= 0) { scene.remove(cubes[i].mesh); cubes.splice(i, 1); }
+  }
+  return cube;
+}
+
+// veľká oranžová kocka sa vznáša a točí, kým ju nechytíš – potom už padá ako ostatné
+addCube(0.2, 0xff8800, new THREE.Vector3(0, 1.4, -1), true);
+
+// ------------------------------------------------------------ fyzika (raz za snímok)
+const up = new THREE.Vector3(0, 1, 0);
+const IDENTITY = new THREE.Quaternion();
+const tmpQ = new THREE.Quaternion(), tmpV = new THREE.Vector3(), tmpQ_axis = new THREE.Vector3();
+
+function physics(dt) {
+  for (const c of cubes) {
+    const m = c.mesh;
+    if (c.heldBy) continue;                          // v ruke ju vedie ruka
+    if (c.floating) { m.rotation.x += 0.6 * dt; m.rotation.y += 0.9 * dt; continue; }
+
+    c.vel.y -= GRAVITY * dt;                         // gravitácia
+    m.position.addScaledVector(c.vel, dt);           // pohyb
+    if (c.spin.lengthSq() > 1e-6) {                  // otáčanie podľa spin (rad/s okolo osi)
+      tmpQ.setFromAxisAngle(tmpQ_axis.copy(c.spin).normalize(), c.spin.length() * dt);
+      m.quaternion.premultiply(tmpQ);
+    }
+
+    // podlaha: kocku berieme ako guľu s polomerom half (jednoduché a stačí to)
+    if (m.position.y < c.half) {
+      m.position.y = c.half;
+      if (c.vel.y < 0) c.vel.y = -c.vel.y * BOUNCE;
+      if (c.vel.y < 0.3) c.vel.y = 0;                // malé poskakovanie utlmí
+      const slow = Math.exp(-FRICTION * dt);         // trenie na zemi
+      c.vel.x *= slow; c.vel.z *= slow; c.spin.multiplyScalar(slow);
+      settleFlat(c, dt);
+    }
+  }
+  pushApart();
+}
+
+// Na zemi sa kocka pomaly „položí“ na stenu: os, ktorá najviac mieri hore, natočí presne hore.
+const axes = [new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 1)];
+function settleFlat(c, dt) {
+  let best = null, bestDot = 0;
+  for (const a of axes) {
+    tmpV.copy(a).applyQuaternion(c.mesh.quaternion);
+    const d = tmpV.dot(up);
+    if (Math.abs(d) > Math.abs(bestDot)) { bestDot = d; best = tmpV.clone(); }
+  }
+  if (bestDot < 0) best.negate();
+  tmpQ.setFromUnitVectors(best, up);                 // otočenie, ktoré by ju položilo rovno
+  tmpQ.slerp(IDENTITY, 1 - Math.min(1, 8 * dt));     // z neho len kúsok za tento snímok
+  c.mesh.quaternion.premultiply(tmpQ);
+}
+
+// Kocky sa neprekrývajú: dve príliš blízko od seba odtlačíme (opäť ako gule).
+const diff = new THREE.Vector3();
+function pushApart() {
+  for (let i = 0; i < cubes.length; i++) {
+    for (let j = i + 1; j < cubes.length; j++) {
+      const a = cubes[i], b = cubes[j];
+      if (a.floating || b.floating) continue;
+      diff.subVectors(b.mesh.position, a.mesh.position);
+      const minD = a.half + b.half, d = diff.length();
+      if (d >= minD || d < 1e-6) continue;
+      diff.divideScalar(d);
+      const overlap = minD - d;
+      const aFree = !a.heldBy, bFree = !b.heldBy;
+      if (!aFree && !bFree) continue;
+      const share = aFree && bFree ? 0.5 : 1;
+      if (aFree) a.mesh.position.addScaledVector(diff, -overlap * share);
+      if (bFree) b.mesh.position.addScaledVector(diff, overlap * share);
+      // rýchlosť proti sebe zrušíme, aby sa do seba znova nenarazili
+      const closing = b.vel.dot(diff) - a.vel.dot(diff);
+      if (closing < 0) {
+        if (aFree) a.vel.addScaledVector(diff, closing * share);
+        if (bFree) b.vel.addScaledVector(diff, -closing * share);
+      }
+    }
+  }
+}
+
+// ------------------------------------------------------------ ovládače
+// getController(0) a (1) sú dva ovládače – ktorý je ľavý a ktorý pravý, určí Quest sám.
+// Každý si pamätá posledné polohy (pre rýchlosť hodu) a kocku, ktorú drží.
+const hands = [];
 for (const i of [0, 1]) {
   const controller = renderer.xr.getController(i);
+  const hand = { controller, held: null, history: [], gamepad: null };
+  hands.push(hand);
+  controller.addEventListener('connected', e => { hand.gamepad = e.data.gamepad; });
+  controller.addEventListener('disconnected', () => { hand.gamepad = null; drop(hand); });
+
+  // spúšť: nová kocka v ruke, hneď padá
   controller.addEventListener('select', () => {
-    const box = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.08, 0.08),
-                               new THREE.MeshStandardMaterial({ color: Math.random() * 0xffffff }));
-    box.position.copy(controller.position);
-    box.quaternion.copy(controller.quaternion);
-    scene.add(box);
+    const c = addCube(0.08, Math.random() * 0xffffff, controller.position);
+    c.mesh.quaternion.copy(controller.quaternion);
+    c.vel.copy(handVelocity(hand));                  // ak práve hýbeš rukou, letí s ňou
   });
+  // bočné tlačidlo: chyť / pusť
+  controller.addEventListener('squeezestart', () => grab(hand));
+  controller.addEventListener('squeezeend', () => drop(hand));
   scene.add(controller);
 }
 
-// 6. slučka: každý snímok pootočí kocku a nakreslí scénu (pre obe oči to urobí three.js)
+function nearestCube(hand) {
+  const p = hand.controller.position;
+  let best = null, bestD = Infinity;
+  for (const c of cubes) {
+    if (c.heldBy) continue;
+    const d = c.mesh.position.distanceTo(p) - c.half * 1.3;   // od povrchu, nie od stredu
+    if (d < GRAB_REACH && d < bestD) { bestD = d; best = c; }
+  }
+  return best;
+}
+
+function grab(hand) {
+  const c = nearestCube(hand);
+  if (!c) return;
+  c.floating = false;
+  c.heldBy = hand;
+  hand.held = c;
+  hand.controller.attach(c.mesh);                    // kocka sa odteraz hýbe s rukou
+  buzz(hand, 0.4, 40);
+}
+
+function drop(hand) {
+  const c = hand.held;
+  if (!c) return;
+  scene.attach(c.mesh);                              // späť do sveta, na tom istom mieste
+  c.vel.copy(handVelocity(hand));                    // rýchlosť ruky = rýchlosť hodu
+  c.spin.copy(handSpin(hand));                       // a točenie zápästia = točenie kocky
+  c.heldBy = null;
+  hand.held = null;
+}
+
+// rýchlosť ruky z polohy teraz a pred ~THROW_WINDOW sekundami
+function handVelocity(hand) {
+  const h = hand.history;
+  if (h.length < 2) return new THREE.Vector3();
+  const now = h[h.length - 1];
+  let old = h[0];
+  for (const s of h) if (now.t - s.t >= THROW_WINDOW) old = s;
+  const dt = now.t - old.t;
+  return dt > 0 ? now.p.clone().sub(old.p).divideScalar(dt) : new THREE.Vector3();
+}
+
+// točenie ruky (os * uhlová rýchlosť) z otočenia teraz a pred chvíľou
+function handSpin(hand) {
+  const h = hand.history;
+  if (h.length < 2) return new THREE.Vector3();
+  const now = h[h.length - 1];
+  let old = h[0];
+  for (const s of h) if (now.t - s.t >= THROW_WINDOW) old = s;
+  const dt = now.t - old.t;
+  if (dt <= 0) return new THREE.Vector3();
+  const dq = now.q.clone().multiply(old.q.clone().invert());
+  const angle = 2 * Math.acos(Math.min(1, Math.abs(dq.w)));
+  const s = Math.sqrt(1 - dq.w * dq.w);
+  if (s < 1e-4) return new THREE.Vector3();
+  const axis = new THREE.Vector3(dq.x / s, dq.y / s, dq.z / s);
+  if (dq.w < 0) axis.negate();
+  return axis.multiplyScalar(angle / dt);
+}
+
+function remember(hand, t) {
+  hand.history.push({ t, p: hand.controller.position.clone(), q: hand.controller.quaternion.clone() });
+  while (hand.history.length > 2 && t - hand.history[0].t > 0.3) hand.history.shift();
+}
+
+// jemné zavibrovanie ovládača (ak ho prehliadač podporuje)
+function buzz(hand, strength, ms) {
+  const act = hand.gamepad && hand.gamepad.hapticActuators && hand.gamepad.hapticActuators[0];
+  if (act && act.pulse) act.pulse(strength, ms);
+}
+
+// kocka, ktorej sa ruka dotýka, jemne svieti – vidíš, čo chytíš
+function highlight() {
+  const near = new Set(hands.map(nearestCube).filter(Boolean));
+  for (const c of cubes) c.mesh.material.emissive.setHex(near.has(c) || c.heldBy ? 0x333333 : 0x000000);
+}
+
+// ------------------------------------------------------------ slučka (každý snímok)
+const clock = new THREE.Clock();
 renderer.setAnimationLoop(() => {
-  cube.rotation.x += 0.01;
-  cube.rotation.y += 0.015;
-  renderer.render(scene, camera);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const t = clock.elapsedTime;
+  for (const hand of hands) remember(hand, t);
+  physics(dt);
+  highlight();
+  renderer.render(scene, camera);                    // pre obe oči to urobí three.js
 });
 
 window.addEventListener('resize', () => {

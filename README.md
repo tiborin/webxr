@@ -2,4 +2,4 @@
 
 Spusti v prehliadači v Queste: **https://tiborin.github.io/webxr/** a stlač START AR.
 
-Točiaca sa kocka v tvojej izbe (passthrough), spúšť pridá kocku tam, kde máš ruku. Postavené na [three.js](https://threejs.org/).
+Kocky v tvojej izbe (passthrough): spúšť pridá kocku do ruky a tá padne na skutočnú podlahu, bočné tlačidlo kocku chytí, pustením ju hodíš. Postavené na [three.js](https://threejs.org/).
