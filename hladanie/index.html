@@ -33,18 +33,23 @@
 <body>
 <p><a href="../" style="color:#9cf">← späť na zoznam</a></p>
 <p>Hľadanie v izbe: nájdi drahokamy schované v tvojej izbe. Otvor v prehliadači v Queste a stlač tlačidlo dole.
-   <small>(verzia 1)</small></p>
+   <small>(verzia 2)</small></p>
 <script type="module">
 import * as THREE from 'three';
 
 // ------------------------------------------------------------ nastavenia
-const VERSION = 'v1';
+const VERSION = 'v2';
 const COUNTS = [5, 8, 12];   // koľko drahokamov schovať (menu Počet)
 const GEM_R = 0.05;          // polomer drahokamu (m)
-const TOUCH = 0.14;          // ovládač bližšie ako toto k drahokamu = zobral si ho
+const TOUCH = 0.18;          // ovládač bližšie ako toto k drahokamu = zobral si ho
 const HEAD_TOUCH = 0.25;     // to isté pre hlavu (keď sa skloníš)
 const MIN_APART = 0.6;       // drahokamy aspoň takto ďaleko od seba
 const MIN_FROM_START = 1.0;  // a aspoň takto ďaleko od miesta, kde stojíš na začiatku
+const FURNITURE_GAP = 0.2;   // skrýša pri nábytku: takto ďaleko od jeho krabice (aby vošla ruka)
+const WALL_GAP = 0.2;        // a aspoň takto ďaleko od steny
+const CLEAR_R = 0.13;        // okolo drahokamu a nad ním nesmie byť nič zo skenu izby…
+const CLEAR_H = 0.6;         // …do tejto výšky nad ním (vnútro skrine, polica nad ním, úzka medzera)
+const CLEAR_HITS = 3;        // koľko bodov skenu už znamená „niečo tam je“
 const ROOM_WAIT = 1.5;       // po štarte počkaj, kým Quest pošle izbu (s)
 const NEAR_ROOM = 0.4;       // nábytok do 40 cm od okraja podlahy patrí k izbe
 const NO_ROOM_RADIUS = 2.0;  // bez Space Setupu: schovaj do kruhu okolo teba
@@ -231,8 +236,9 @@ function buildMesh(mesh) {
     max.max(new THREE.Vector3(v[i], v[i + 1], v[i + 2]));
   }
   const label = norm(mesh.semanticLabel);
-  return { label, isRoom: /global/.test(label) || v.length / 3 > 1000, time: mesh.lastChangedTime,
-           matrix: new THREE.Matrix4(), min, max };
+  const isRoom = /global/.test(label) || v.length / 3 > 1000;
+  return { label, isRoom, time: mesh.lastChangedTime, matrix: new THREE.Matrix4(), min, max,
+           verts: isRoom ? Float32Array.from(v) : null };   // sken izby: body skutočných povrchov
 }
 
 function sync(found, store, build, spaceOf, frame, ref) {
@@ -360,7 +366,7 @@ function planHiding(n) {
     for (const [u, h, v, hv] of [[b.ua, b.ha, b.ub, b.hb], [b.ub, b.hb, b.ua, b.ha]]) {
       for (const s of [1, -1]) {
         const out = u.clone().multiplyScalar(s);
-        const p = b.c.clone().addScaledVector(out, h + 0.12 + GEM_R).addScaledVector(v, rnd() * hv * 0.7);
+        const p = b.c.clone().addScaledVector(out, h + FURNITURE_GAP + GEM_R).addScaledVector(v, rnd() * hv * 0.7);
         p.y = lowY;
         const away = out.dot(b.c.clone().sub(start).setY(0)) > 0;    // strana odvrátená od teba
         cands.push({ p, w: away ? 4 : 1.5, where: away ? `za ${instr(b.label)}` : `pri ${loc(b.label)}` });
@@ -371,7 +377,7 @@ function planHiding(n) {
     if ((b.label === 'table' || b.label === 'desk') && height > 0.4 && Math.min(b.ha, b.hb) > 0.2) {
       const p = b.c.clone().addScaledVector(b.ua, rnd() * b.ha * 0.5).addScaledVector(b.ub, rnd() * b.hb * 0.5);
       p.y = lowY;
-      cands.push({ p, w: 3, where: `pod ${instr(b.label)}`, under: b });
+      cands.push({ p, w: 3, where: `pod ${instr(b.label)}`, under: b, roof: b.top - 0.08 });
     }
     // navrchu (nie príliš vysoko)
     if (height < 1.6) {
@@ -388,11 +394,13 @@ function planHiding(n) {
     const atWall = poly && distToPoly(p.x, p.z, poly) < 0.4;
     cands.push({ p, w: atWall ? 0.8 : 0.3, where: atWall ? 'pri stene' : 'na zemi' });
   }
-  // zahoď zlé: mimo podlahy, v nábytku, príliš blízko začiatku
+  // zahoď zlé: mimo podlahy, pri stene, v nábytku, príliš blízko začiatku, zakryté skenom izby
+  const scan = scanGrid();
   const ok = cands.filter(c => {
-    if (!onFloor(c.p.x, c.p.z, 0.1)) return false;
+    if (!onFloor(c.p.x, c.p.z, c.top ? 0.1 : WALL_GAP)) return false;
     if (Math.hypot(c.p.x - start.x, c.p.z - start.z) < MIN_FROM_START) return false;
-    return boxes.every(b => b === c.under || !insideBox(c.p, b, GEM_R));
+    if (!boxes.every(b => b === c.under || !insideBox(c.p, b, GEM_R))) return false;
+    return !scanBlocked(scan, c.p, c.roof ?? c.p.y + CLEAR_H);
   });
   // náhodne podľa váhy, nie príliš blízko seba (keď nestačí, povolíme bližšie)
   const chosen = [];
@@ -406,6 +414,47 @@ function planHiding(n) {
     }
   }
   return chosen;
+}
+
+// Sken izby (global mesh) = body na skutočných povrchoch. Rozdelíme ich do kociek 10 cm,
+// aby sa rýchlo dalo spýtať „je niečo pri tomto mieste?“.
+const CELL = 0.1;
+const cellKey = (x, y, z) => `${Math.floor(x / CELL)},${Math.floor(y / CELL)},${Math.floor(z / CELL)}`;
+function scanGrid() {
+  const grid = new Map();
+  const p = new THREE.Vector3();
+  for (const it of room.meshes.values()) {
+    if (!it.isRoom || !it.verts) continue;
+    const v = it.verts;
+    for (let i = 0; i < v.length; i += 3) {
+      p.set(v[i], v[i + 1], v[i + 2]).applyMatrix4(it.matrix);
+      const k = cellKey(p.x, p.y, p.z);
+      const list = grid.get(k);
+      if (list) list.push(p.clone()); else grid.set(k, [p.clone()]);
+    }
+  }
+  return grid;
+}
+
+// je v valci okolo drahokamu (polomer CLEAR_R, od jeho spodku po výšku roof) niečo zo skenu?
+// Podlaha pod ním sa nepočíta – valec začína kúsok nad ňou.
+function scanBlocked(grid, p, roof) {
+  if (!grid.size) return false;                      // bez skenu sa spoliehame len na krabice
+  const y0 = p.y - GEM_R + 0.04;
+  let hits = 0;
+  const r = Math.ceil(CLEAR_R / CELL);
+  const [cx, cz] = [Math.floor(p.x / CELL), Math.floor(p.z / CELL)];
+  for (let iy = Math.floor(y0 / CELL); iy <= Math.floor(roof / CELL); iy++) {
+    for (let ix = cx - r; ix <= cx + r; ix++) {
+      for (let iz = cz - r; iz <= cz + r; iz++) {
+        for (const q of grid.get(`${ix},${iy},${iz}`) || []) {
+          if (q.y < y0 || q.y > roof) continue;
+          if (Math.hypot(q.x - p.x, q.z - p.z) < CLEAR_R && ++hits >= CLEAR_HITS) return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 function randomFloorPoint() {
