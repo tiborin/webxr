@@ -32,13 +32,13 @@
 <body>
 <p><a href="../" style="color:#9cf">← späť na zoznam</a></p>
 <p>Portály: roboty vychádzajú zo stien tvojej izby, ty ich strieľaš. Otvor v prehliadači v Queste a stlač tlačidlo dole.
-   <small>(verzia 1)</small></p>
+   <small>(verzia 2)</small></p>
 <script type="module">
 import * as THREE from 'three';
 const V3 = THREE.Vector3;
 
 // ------------------------------------------------------------ nastavenia
-const VERSION = 'v1';
+const VERSION = 'v2';
 const MAX_HEARTS = 5;
 const ROBOT_HP = 2;          // koľko zásahov robot vydrží
 const ROBOT_SPEED = 0.45;    // m/s
@@ -276,8 +276,9 @@ function buildMesh(mesh) {
     max.max(new V3(v[i], v[i + 1], v[i + 2]));
   }
   const label = norm(mesh.semanticLabel);
-  return { label, isRoom: /global/.test(label) || v.length / 3 > 1000, time: mesh.lastChangedTime,
-           matrix: new THREE.Matrix4(), min, max };
+  const isRoom = /global/.test(label) || v.length / 3 > 1000;
+  return { label, isRoom, time: mesh.lastChangedTime, matrix: new THREE.Matrix4(), min, max,
+           verts: isRoom ? Float32Array.from(v) : null };   // sken izby: body skutočných povrchov
 }
 
 function sync(found, store, build, spaceOf, frame, ref) {
@@ -377,6 +378,46 @@ function insideBox(p, b, pad) {
          p.y > b.bottom - pad && p.y < b.top + pad;
 }
 
+// všetky body skenu izby vo svete (raz za vlnu)
+function scanPoints() {
+  const out = [];
+  const p = new V3();
+  for (const it of room.meshes.values()) {
+    if (!it.isRoom || !it.verts) continue;
+    for (let i = 0; i < it.verts.length; i += 3) {
+      p.set(it.verts[i], it.verts[i + 1], it.verts[i + 2]).applyMatrix4(it.matrix);
+      out.push(p.x, p.y, p.z);
+    }
+  }
+  return out;
+}
+
+// Je priestor pred portálom voľný? Kváder: celá šírka portálu, od 12 cm pred stenou po 1,3 m,
+// od 15 cm nad podlahou po vrch portálu. Nesmie v ňom byť nábytok ani body skenu
+// (inak by portál alebo vychádzajúci robot bol za nábytkom).
+function frontIsFree(base, n, t, scan) {
+  for (const along of [-PORTAL_R, 0, PORTAL_R]) {
+    for (const out of [0.3, 0.7, 1.1]) {
+      for (const y of [floorY + 0.3, base.y]) {
+        const q = base.clone().addScaledVector(t, along).addScaledVector(n, out);
+        q.y = y;
+        if (game.boxes.some(b => insideBox(q, b, 0.1))) return false;
+      }
+    }
+  }
+  let hits = 0;
+  for (let i = 0; i < scan.length; i += 3) {
+    const y = scan[i + 1];
+    if (y < floorY + 0.15 || y > base.y + PORTAL_R) continue;
+    const dx = scan[i] - base.x, dz = scan[i + 2] - base.z;
+    const d = dx * n.x + dz * n.z;
+    if (d < 0.12 || d > 1.3) continue;
+    if (Math.abs(dx * t.x + dz * t.z) > PORTAL_R + 0.1) continue;
+    if (++hits >= 8) return false;
+  }
+  return true;
+}
+
 // steny izby, kde stojíš: stred, kolmica do izby (n), smer pozdĺž steny (t) a jej rozsah
 function findWalls() {
   const poly = floorPoly();
@@ -465,6 +506,7 @@ function choosePortals(k) {
   const { walls, openings } = findWalls();
   game.walls = walls.length;
   const head = camera.position;
+  const scan = scanPoints();
   const cands = [];
   for (const w of walls) {
     if (w.hi - w.lo < 2 * PORTAL_R + 0.3) continue;
@@ -475,7 +517,7 @@ function choosePortals(k) {
       const front = base.clone().addScaledVector(w.n, 1.0);
       front.y = floorY + 0.3;
       if (!onFloor(front.x, front.z, 0.2)) continue;                         // pred portálom podlaha
-      if (game.boxes.some(b => insideBox(front, b, 0.3))) continue;          // nie nábytok
+      if (!frontIsFree(base, w.n, w.t, scan)) continue;                      // pred ním nič nestojí
       if (openings.some(o => Math.hypot(o.x - base.x, o.z - base.z) < 0.9)) continue;   // nie dvere, okno
       if (Math.hypot(base.x - head.x, base.z - head.z) < 1.5) continue;      // nie hneď pri tebe
       cands.push({ base, n: w.n.clone(), wall: w, virtual: false });
@@ -1057,7 +1099,7 @@ function updateMenu() {
 }
 
 // ------------------------------------------------------------ zakrývanie
-const occlusion = { on: true };
+const occlusion = { on: false };          // v Portáloch radšej vidieť všetko
 function occlusionText() {
   if (!renderer.xr.isPresenting) return occlusion.on ? 'zap' : 'vyp';
   if (!renderer.xr.hasDepthSensing()) return 'nejde';
