@@ -1,0 +1,1128 @@
+<!DOCTYPE html>
+<!--
+  Portály – WebXR strieľačka v zmiešanej realite.
+  Na stenách tvojej izby (zo Space Setupu) sa otvoria portály, vyjdú z nich žlté roboty a idú k tebe.
+  Ty máš v každej ruke blaster. Zasiahnutý robot sa rozpadne na súčiastky, ktoré sa odrazia od podlahy.
+    spúšť          strieľaj (držaná = strieľa stále); strela robota sa dá aj zostreliť
+    uhni / skrč sa pomalé strely robotov – zásah ti zoberie srdce
+    Y              menu (Pokračovať / Nová hra / Zakrývanie / Koniec)
+  Vlny: každá má viac robotov, po vlne dostaneš srdce späť. Nápoveda je na ľavej ruke.
+
+  Ako to funguje:
+    steny     – frame.detectedPlanes so semanticLabel 'wall' v izbe, kde stojíš; portál = miesto na stene,
+                pred ktorým je voľná podlaha (nie nábytok, nie dvere ani okno)
+    robot     – skupina krabíc (nohy, telo, hlava, ruky); kým vychádza zo steny, rovina orezania
+                (clipping plane) na stene skryje časť, ktorá je ešte „za stenou“
+    rozpad    – každá krabica robota sa odpojí a padá sama (gravitácia, odraz od podlahy)
+    zakrývanie – hĺbkový senzor Questu (three.js to robí samo), robot za gaučom je schovaný
+-->
+<html lang="sk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Portály – WebXR</title>
+  <style>body { margin: 0; background: #222; color: #eee; font-family: sans-serif; }
+         p { padding: 1em; }</style>
+  <script type="importmap">
+    { "imports": {
+        "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/" } }
+  </script>
+</head>
+<body>
+<p><a href="../" style="color:#9cf">← späť na zoznam</a></p>
+<p>Portály: roboty vychádzajú zo stien tvojej izby, ty ich strieľaš. Otvor v prehliadači v Queste a stlač tlačidlo dole.
+   <small>(verzia 1)</small></p>
+<script type="module">
+import * as THREE from 'three';
+const V3 = THREE.Vector3;
+
+// ------------------------------------------------------------ nastavenia
+const VERSION = 'v1';
+const MAX_HEARTS = 5;
+const ROBOT_HP = 2;          // koľko zásahov robot vydrží
+const ROBOT_SPEED = 0.45;    // m/s
+const SIDE_SPEED = 0.25;     // úkroky, keď už stojí pri tebe
+const STOP_DIST = 1.6;       // na takúto vzdialenosť od teba zastane
+const FIRE_MIN = 2.5, FIRE_MAX = 4.5;   // ako často robot strieľa (s)
+const CHARGE_TIME = 0.6;     // pred výstrelom mu zasvieti zbraň (varovanie)
+const BOLT_SPEED = 2.0;      // strela robota (m/s) – dá sa uhnúť
+const BOLT_HIT = 0.2;        // strela bližšie k hlave ako toto = zásah
+const AIM_ERROR = 0.12;      // roboty nemieria úplne presne
+const FIRE_EVERY = 0.2;      // tvoj blaster: jeden výstrel za 0,2 s
+const PORTAL_R = 0.6;        // polomer portálu
+const PORTAL_Y = 0.72;       // stred portálu nad podlahou
+const MAX_PIECES = 300;      // súčiastky na zemi (najstaršie zmiznú)
+const ROOM_WAIT = 1.5;       // po štarte počkaj na izbu (s)
+const NEAR_ROOM = 0.4;
+const NO_ROOM_RADIUS = 4.0;
+
+// ------------------------------------------------------------ renderer, tlačidlo, scéna
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+renderer.localClippingEnabled = true;               // orezanie robota na stene portálu
+document.body.appendChild(renderer.domElement);
+
+let audio = null;
+const button = document.createElement('button');
+button.textContent = `START AR (${VERSION})`;
+button.style.cssText = 'position:absolute; bottom:20px; left:50%; transform:translateX(-50%);' +
+                       'padding:16px 32px; font-size:20px; border-radius:8px;';
+document.body.appendChild(button);
+button.onclick = async () => {
+  const current = renderer.xr.getSession();
+  if (current) { current.end(); return; }
+  audio = audio || new AudioContext();
+  audio.resume();
+  const base = { requiredFeatures: ['local-floor'], optionalFeatures: ['plane-detection', 'mesh-detection'] };
+  const depth = { ...base, optionalFeatures: [...base.optionalFeatures, 'depth-sensing'],
+                  depthSensing: { usagePreference: ['gpu-optimized'],
+                                  dataFormatPreference: ['luminance-alpha', 'float32'] } };
+  try {
+    let session;
+    try { session = await navigator.xr.requestSession('immersive-ar', depth); }
+    catch (e) { session = await navigator.xr.requestSession('immersive-ar', base); }
+    await renderer.xr.setSession(session);
+    button.textContent = 'STOP AR';
+    session.addEventListener('end', () => { button.textContent = `START AR (${VERSION})`; });
+  } catch (e) {
+    button.textContent = 'AR nejde: ' + e.message;
+  }
+};
+if (!navigator.xr) button.textContent = 'Tento prehliadač nevie WebXR (HTTPS?)';
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.01, 20);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x444466, 2.0));
+const sun = new THREE.DirectionalLight(0xffffff, 1.5);
+sun.position.set(1, 3, 2);
+scene.add(sun);
+
+const rand = (a, b) => a + Math.random() * (b - a);
+
+// ------------------------------------------------------------ zvuky (vyrobené, žiadne súbory)
+function tone(freq, dur, vol = 0.2, type = 'sine', delay = 0) {
+  if (!audio) return;
+  const t0 = audio.currentTime + delay;
+  const o = audio.createOscillator(), g = audio.createGain();
+  o.type = type;
+  o.frequency.value = freq;
+  g.gain.setValueAtTime(0.0001, t0);
+  g.gain.exponentialRampToValueAtTime(vol, t0 + 0.01);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  o.connect(g).connect(audio.destination);
+  o.start(t0);
+  o.stop(t0 + dur + 0.05);
+}
+function sweep(f0, f1, dur, vol = 0.15, type = 'sine') {
+  if (!audio) return;
+  const t0 = audio.currentTime;
+  const o = audio.createOscillator(), g = audio.createGain();
+  o.type = type;
+  o.frequency.setValueAtTime(f0, t0);
+  o.frequency.exponentialRampToValueAtTime(f1, t0 + dur);
+  g.gain.setValueAtTime(vol, t0);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  o.connect(g).connect(audio.destination);
+  o.start(t0);
+  o.stop(t0 + dur + 0.05);
+}
+let noiseBuffer = null;
+function noise(dur, vol, cutoff) {
+  if (!audio) return;
+  if (!noiseBuffer) {
+    noiseBuffer = audio.createBuffer(1, audio.sampleRate, audio.sampleRate);
+    const d = noiseBuffer.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  }
+  const t0 = audio.currentTime;
+  const src = audio.createBufferSource(), f = audio.createBiquadFilter(), g = audio.createGain();
+  src.buffer = noiseBuffer;
+  f.type = 'lowpass';
+  f.frequency.value = cutoff;
+  g.gain.setValueAtTime(vol, t0);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  src.connect(f).connect(g).connect(audio.destination);
+  src.start(t0);
+  src.stop(t0 + dur);
+}
+const SND = {
+  shoot: () => sweep(1400, 300, 0.12, 0.1, 'square'),
+  hit: () => tone(220, 0.08, 0.15, 'square'),
+  boom: () => { noise(0.6, 0.5, 1200); sweep(200, 50, 0.4, 0.2, 'sawtooth'); },
+  robotFire: () => sweep(500, 900, 0.15, 0.08, 'sawtooth'),
+  charge: () => sweep(200, 600, CHARGE_TIME, 0.05, 'sine'),
+  hurt: () => { noise(0.25, 0.4, 400); tone(110, 0.3, 0.25, 'sawtooth'); },
+  boltDown: () => tone(1200, 0.1, 0.1, 'triangle'),
+  portal: () => sweep(150, 900, 0.8, 0.12, 'sine'),
+  wave: () => [0, 4, 7].forEach((s, i) => tone(523 * 2 ** (s / 12), 0.3, 0.15, 'triangle', i * 0.1)),
+  heart: () => [0, 7, 12].forEach((s, i) => tone(660 * 2 ** (s / 12), 0.25, 0.12, 'sine', i * 0.08)),
+  over: () => [7, 4, 0, -5].forEach((s, i) => tone(392 * 2 ** (s / 12), 0.4, 0.15, 'triangle', i * 0.18)),
+};
+
+// ------------------------------------------------------------ panely
+function makePanel(width, height, pxWidth, draw) {
+  const canvas = document.createElement('canvas');
+  canvas.width = pxWidth;
+  canvas.height = Math.round(pxWidth * height / width);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(width, height),
+                              new THREE.MeshBasicMaterial({ map: texture, transparent: true, depthTest: false }));
+  mesh.renderOrder = 10;
+  const panel = { mesh, canvas, key: null,
+    refresh(key) {
+      if (key === panel.key) return;
+      panel.key = key;
+      draw(canvas.getContext('2d'), canvas.width, canvas.height);
+      texture.needsUpdate = true;
+    } };
+  return panel;
+}
+
+function roundRect(g, x, y, w, h, r, fill) {
+  g.fillStyle = fill;
+  g.beginPath();
+  g.roundRect(x, y, w, h, r);
+  g.fill();
+}
+
+function inFront(obj, distance, dy) {
+  const head = camera.position;
+  const fwd = new V3(0, 0, -1).applyQuaternion(camera.quaternion);
+  fwd.y = 0;
+  if (fwd.lengthSq() < 1e-6) fwd.set(0, 0, -1);
+  fwd.normalize();
+  obj.position.copy(head).addScaledVector(fwd, distance);
+  obj.position.y += dy;
+  obj.lookAt(head.x, obj.position.y, head.z);
+}
+
+// ------------------------------------------------------------ stav hry
+// state: 'wait' = čakáme na izbu, 'pause' = medzi vlnami, 'play' = vlna beží, 'over' = koniec
+const game = { state: 'wait', wave: 0, hearts: MAX_HEARTS, score: 0, toSpawn: 0, spawnAt: 0, nextWaveAt: 0,
+               portals: [], boxes: [], walls: 0, start: new V3(), newBest: false };
+let gt = 0;                  // herný čas (stojí, keď je otvorené menu)
+const BEST_KEY = 'portaly-best';
+const bestScore = () => Number(localStorage.getItem(BEST_KEY)) || 0;
+
+const help = makePanel(0.16, 0.11, 512, (g, w, h) => {
+  g.clearRect(0, 0, w, h);
+  roundRect(g, 0, 0, w, h, 24, 'rgba(20, 30, 50, 0.85)');
+  g.fillStyle = '#fff';
+  g.font = 'bold 34px sans-serif';
+  g.fillText(game.state === 'wait' ? 'Hľadám steny…' : `Vlna ${game.wave} · Skóre ${game.score}`, 24, 50);
+  g.font = '44px sans-serif';
+  g.fillStyle = '#ff4466';
+  g.fillText('♥'.repeat(Math.max(0, game.hearts)), 24, 100);
+  g.fillStyle = '#556';
+  g.fillText('♥'.repeat(MAX_HEARTS - Math.max(0, game.hearts)), 24 + 44 * Math.max(0, game.hearts), 100);
+  g.fillStyle = '#fff';
+  g.font = '26px sans-serif';
+  ['Spúšť – strieľaj (držaná = stále)', 'Uhni, skrč sa alebo strelu zostreľ',
+   `Y – menu · rekord ${bestScore()}`].forEach((t, i) => g.fillText(t, 24, 145 + i * 38));
+  g.fillStyle = '#9cf';
+  g.font = '24px sans-serif';
+  g.fillText(`Steny: ${game.walls} · zakrývanie: ${occlusionText()}`, 24, h - 14);
+});
+help.mesh.position.set(0, 0.07, 0.06);
+help.mesh.rotation.x = -Math.PI / 4;
+
+const msg = { lines: [], until: 0, color: '#fff' };
+msg.panel = makePanel(0.6, 0.24, 768, (g, w, h) => {
+  g.clearRect(0, 0, w, h);
+  roundRect(g, 0, 0, w, h, 30, 'rgba(20, 30, 50, 0.85)');
+  g.fillStyle = msg.color;
+  g.textAlign = 'center';
+  msg.lines.forEach((t, i) => {
+    g.font = i === 0 ? 'bold 54px sans-serif' : '40px sans-serif';
+    g.fillText(t, w / 2, 80 + i * 70);
+  });
+  g.textAlign = 'left';
+});
+msg.panel.mesh.visible = false;
+scene.add(msg.panel.mesh);
+
+function say(lines, seconds, color = '#fff') {
+  msg.lines = lines;
+  msg.color = color;
+  msg.until = gt + seconds;
+  msg.panel.refresh(lines.join('|') + color);
+  inFront(msg.panel.mesh, 1.2, 0.15);
+  msg.panel.mesh.visible = true;
+}
+
+// ------------------------------------------------------------ izba zo Space Setupu
+const room = { planes: new Map(), meshes: new Map(), here: null };
+let floorY = 0;
+const SKIP = new Set(['wall', 'floor', 'ceiling', 'door frame', 'window frame', 'wall art',
+                      'invisible wall face', 'global mesh']);
+const norm = label => (label || 'other').toLowerCase().replace(/_/g, ' ');
+
+function buildPlane(plane) {
+  return { label: norm(plane.semanticLabel || (plane.orientation === 'vertical' ? 'wall' : 'other')),
+           horizontal: plane.orientation === 'horizontal', time: plane.lastChangedTime,
+           matrix: new THREE.Matrix4(),
+           localPoly: plane.polygon.map(p => new V3(p.x, 0, p.z)) };
+}
+
+function buildMesh(mesh) {
+  const v = mesh.vertices;
+  const min = new V3(Infinity, Infinity, Infinity), max = min.clone().negate();
+  for (let i = 0; i < v.length; i += 3) {
+    min.min(new V3(v[i], v[i + 1], v[i + 2]));
+    max.max(new V3(v[i], v[i + 1], v[i + 2]));
+  }
+  const label = norm(mesh.semanticLabel);
+  return { label, isRoom: /global/.test(label) || v.length / 3 > 1000, time: mesh.lastChangedTime,
+           matrix: new THREE.Matrix4(), min, max };
+}
+
+function sync(found, store, build, spaceOf, frame, ref) {
+  if (!found) return;
+  for (const thing of [...store.keys()]) if (!found.has(thing)) store.delete(thing);
+  for (const thing of found) {
+    let item = store.get(thing);
+    if (!item || item.time !== thing.lastChangedTime) { item = build(thing); store.set(thing, item); }
+    const pose = frame.getPose(spaceOf(thing), ref);
+    if (pose) item.matrix.fromArray(pose.transform.matrix);
+  }
+}
+
+const worldPoly = item => item.localPoly.map(p => p.clone().applyMatrix4(item.matrix));
+const mean = pts => pts.reduce((a, p) => a.add(p), new V3()).divideScalar(pts.length);
+
+function insidePoly(x, z, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[i], b = poly[j];
+    if ((a.z > z) !== (b.z > z) && x < (b.x - a.x) * (z - a.z) / (b.z - a.z) + a.x) inside = !inside;
+  }
+  return inside;
+}
+
+function distToPoly(x, z, poly) {
+  let best = Infinity;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[j], b = poly[i];
+    const dx = b.x - a.x, dz = b.z - a.z;
+    const t = Math.max(0, Math.min(1, ((x - a.x) * dx + (z - a.z) * dz) / (dx * dx + dz * dz || 1)));
+    best = Math.min(best, Math.hypot(x - (a.x + t * dx), z - (a.z + t * dz)));
+  }
+  return best;
+}
+
+function updateRoom(frame) {
+  const ref = renderer.xr.getReferenceSpace();
+  sync(frame.detectedPlanes, room.planes, buildPlane, p => p.planeSpace, frame, ref);
+  sync(frame.detectedMeshes, room.meshes, buildMesh, m => m.meshSpace, frame, ref);
+  const h = camera.position;
+  if (room.here && ![...room.planes.values()].includes(room.here)) room.here = null;
+  for (const item of room.planes.values()) {
+    if (item.label !== 'floor') continue;
+    item.poly = worldPoly(item);
+    if (insidePoly(h.x, h.z, item.poly)) room.here = item;
+  }
+  floorY = room.here ? room.here.poly[0].y : 0;
+}
+
+const floorPoly = () => room.here && room.here.poly;
+function inRoom(x, z) {
+  const poly = floorPoly();
+  return !poly || insidePoly(x, z, poly) || distToPoly(x, z, poly) < NEAR_ROOM;
+}
+function onFloor(x, z, margin) {
+  const poly = floorPoly();
+  if (!poly) return Math.hypot(x - game.start.x, z - game.start.z) < NO_ROOM_RADIUS;
+  return insidePoly(x, z, poly) && distToPoly(x, z, poly) >= margin;
+}
+
+// nábytok ako krabica vo svete (stred, dve vodorovné osi, spodok, vrch) – roboty ho obchádzajú
+function furnitureBoxes() {
+  const boxes = [];
+  const col = (m, i) => new V3().setFromMatrixColumn(m, i);
+  for (const it of room.meshes.values()) {
+    if (it.isRoom || SKIP.has(it.label)) continue;
+    const c = it.min.clone().add(it.max).multiplyScalar(0.5).applyMatrix4(it.matrix);
+    const half = it.max.clone().sub(it.min).multiplyScalar(0.5);
+    const axes = [0, 1, 2].map(i => {
+      const d = col(it.matrix, i);
+      return { d: d.normalize(), len: half.getComponent(i) * d.length() };
+    });
+    const up = axes.reduce((a, b) => (Math.abs(b.d.y) > Math.abs(a.d.y) ? b : a));
+    const [a, b] = axes.filter(x => x !== up);
+    const flat = x => x.d.clone().setY(0).normalize();
+    const hy = up.len * Math.abs(up.d.y);
+    boxes.push({ c, ua: flat(a), ub: flat(b), ha: a.len, hb: b.len, bottom: c.y - hy, top: c.y + hy });
+  }
+  for (const it of room.planes.values()) {
+    if (!it.horizontal || SKIP.has(it.label)) continue;
+    const xs = it.localPoly.map(p => p.x), zs = it.localPoly.map(p => p.z);
+    const c = new V3((Math.min(...xs) + Math.max(...xs)) / 2, 0, (Math.min(...zs) + Math.max(...zs)) / 2)
+      .applyMatrix4(it.matrix);
+    if (c.y - floorY < 0.15) continue;
+    const ex = col(it.matrix, 0), ez = col(it.matrix, 2);
+    boxes.push({ c, ua: ex.clone().setY(0).normalize(), ub: ez.clone().setY(0).normalize(),
+                 ha: (Math.max(...xs) - Math.min(...xs)) / 2 * ex.length(),
+                 hb: (Math.max(...zs) - Math.min(...zs)) / 2 * ez.length(), bottom: floorY, top: c.y });
+  }
+  return boxes.filter(b => inRoom(b.c.x, b.c.z));
+}
+
+function insideBox(p, b, pad) {
+  const d = p.clone().sub(b.c);
+  return Math.abs(d.dot(b.ua)) < b.ha + pad && Math.abs(d.dot(b.ub)) < b.hb + pad &&
+         p.y > b.bottom - pad && p.y < b.top + pad;
+}
+
+// steny izby, kde stojíš: stred, kolmica do izby (n), smer pozdĺž steny (t) a jej rozsah
+function findWalls() {
+  const poly = floorPoly();
+  const center = poly ? mean(poly.map(p => p.clone())) : camera.position.clone();
+  const walls = [], openings = [];
+  for (const it of room.planes.values()) {
+    if (it.label === 'door frame' || it.label === 'window frame' || it.label === 'door') {
+      openings.push(mean(worldPoly(it)));
+      continue;
+    }
+    if (it.label !== 'wall' || it.horizontal) continue;
+    const pts = worldPoly(it);
+    const c = mean(pts.map(p => p.clone()));
+    if (!inRoom(c.x, c.z)) continue;
+    const n = new V3().setFromMatrixColumn(it.matrix, 1).setY(0).normalize();
+    if (n.lengthSq() < 0.5) continue;
+    if (n.dot(center.clone().sub(c).setY(0)) < 0) n.negate();
+    const t = new V3(0, 1, 0).cross(n).normalize();
+    const s = pts.map(p => p.clone().sub(c).dot(t));
+    walls.push({ c, n, t, lo: Math.min(...s), hi: Math.max(...s) });
+  }
+  return { walls, openings };
+}
+
+// ------------------------------------------------------------ portály
+const swirlTexture = (() => {
+  const c = document.createElement('canvas');
+  c.width = c.height = 256;
+  const g = c.getContext('2d');
+  const grad = g.createRadialGradient(128, 128, 0, 128, 128, 128);
+  grad.addColorStop(0, '#05010f');
+  grad.addColorStop(0.6, '#2a0a5e');
+  grad.addColorStop(1, '#5fd8ff');
+  g.fillStyle = grad;
+  g.beginPath();
+  g.arc(128, 128, 128, 0, Math.PI * 2);
+  g.fill();
+  g.lineWidth = 6;
+  for (let arm = 0; arm < 4; arm++) {
+    g.strokeStyle = arm % 2 ? 'rgba(120,230,255,0.6)' : 'rgba(200,120,255,0.6)';
+    g.beginPath();
+    for (let i = 0; i <= 60; i++) {
+      const a = arm * Math.PI / 2 + i * 0.09, r = i * 2;
+      const x = 128 + Math.cos(a) * r, y = 128 + Math.sin(a) * r;
+      i ? g.lineTo(x, y) : g.moveTo(x, y);
+    }
+    g.stroke();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+})();
+const glowTexture = (() => {
+  const c = document.createElement('canvas');
+  c.width = c.height = 64;
+  const g = c.getContext('2d');
+  const grad = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  grad.addColorStop(0, 'rgba(255,255,255,1)');
+  grad.addColorStop(0.3, 'rgba(255,255,255,0.5)');
+  grad.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 64, 64);
+  return new THREE.CanvasTexture(c);
+})();
+
+function makePortal(spot) {
+  const group = new THREE.Group();
+  group.position.copy(spot.base).addScaledVector(spot.n, 0.04);   // kúsok pred stenou
+  group.lookAt(group.position.clone().add(spot.n));
+  const disc = new THREE.Mesh(new THREE.CircleGeometry(PORTAL_R, 48),
+                              new THREE.MeshBasicMaterial({ map: swirlTexture, transparent: true, opacity: 0.95,
+                                                            depthWrite: false }));
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(PORTAL_R, 0.035, 8, 48),
+                              new THREE.MeshBasicMaterial({ color: 0x66ffff }));
+  const glow = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTexture, color: 0x8866ff, transparent: true,
+                                                           blending: THREE.AdditiveBlending, depthWrite: false }));
+  glow.scale.setScalar(PORTAL_R * 3);
+  group.add(disc, ring, glow);
+  group.scale.setScalar(0.01);
+  scene.add(group);
+  SND.portal();
+  return { ...spot, group, disc, open: 0, closing: false };
+}
+
+function choosePortals(k) {
+  const { walls, openings } = findWalls();
+  game.walls = walls.length;
+  const head = camera.position;
+  const cands = [];
+  for (const w of walls) {
+    if (w.hi - w.lo < 2 * PORTAL_R + 0.3) continue;
+    for (let i = 0; i < 8; i++) {
+      const s = rand(w.lo + PORTAL_R + 0.15, w.hi - PORTAL_R - 0.15);
+      const base = w.c.clone().addScaledVector(w.t, s);
+      base.y = floorY + PORTAL_Y;
+      const front = base.clone().addScaledVector(w.n, 1.0);
+      front.y = floorY + 0.3;
+      if (!onFloor(front.x, front.z, 0.2)) continue;                         // pred portálom podlaha
+      if (game.boxes.some(b => insideBox(front, b, 0.3))) continue;          // nie nábytok
+      if (openings.some(o => Math.hypot(o.x - base.x, o.z - base.z) < 0.9)) continue;   // nie dvere, okno
+      if (Math.hypot(base.x - head.x, base.z - head.z) < 1.5) continue;      // nie hneď pri tebe
+      cands.push({ base, n: w.n.clone(), wall: w, virtual: false });
+    }
+  }
+  cands.sort(() => Math.random() - 0.5);
+  const chosen = [];
+  for (const differentWall of [true, false]) {
+    for (const c of cands) {
+      if (chosen.length >= k) break;
+      if (chosen.includes(c)) continue;
+      if (differentWall && chosen.some(o => o.wall === c.wall)) continue;
+      if (chosen.some(o => o.base.distanceTo(c.base) < 1.6)) continue;
+      chosen.push(c);
+    }
+  }
+  if (chosen.length) return chosen;
+  // bez stien: portály visia vo vzduchu okolo teba
+  const a0 = Math.random() * Math.PI * 2;
+  return Array.from({ length: k }, (_, i) => {
+    const a = a0 + i * Math.PI * 2 / k + rand(-0.3, 0.3);
+    const base = new V3(head.x + Math.cos(a) * 2.6, floorY + PORTAL_Y, head.z + Math.sin(a) * 2.6);
+    const n = new V3(head.x - base.x, 0, head.z - base.z).normalize();
+    return { base, n, virtual: true };
+  });
+}
+
+function updatePortals(dt) {
+  for (const p of [...game.portals]) {
+    p.open = p.closing ? p.open - dt * 1.5 : Math.min(1, p.open + dt * 1.5);
+    p.group.scale.setScalar(Math.max(0.01, p.open));
+    p.disc.rotation.z -= dt * 2;
+    if (p.closing && p.open <= 0) {
+      scene.remove(p.group);
+      game.portals.splice(game.portals.indexOf(p), 1);
+    }
+  }
+}
+
+// ------------------------------------------------------------ roboty
+// Žltý krabicový robot (~1,2 m). Predok = +z (lookAt natočí +z k cieľu).
+const GEO = {
+  leg: new THREE.BoxGeometry(0.12, 0.38, 0.14),
+  foot: new THREE.BoxGeometry(0.15, 0.06, 0.22),
+  body: new THREE.BoxGeometry(0.46, 0.42, 0.3),
+  chest: new THREE.BoxGeometry(0.2, 0.12, 0.02),
+  head: new THREE.BoxGeometry(0.3, 0.22, 0.26),
+  visor: new THREE.BoxGeometry(0.24, 0.07, 0.02),
+  eye: new THREE.BoxGeometry(0.05, 0.035, 0.02),
+  antenna: new THREE.CylinderGeometry(0.01, 0.01, 0.12, 6),
+  bulb: new THREE.SphereGeometry(0.025, 10, 8),
+  arm: new THREE.BoxGeometry(0.09, 0.34, 0.1),
+  gun: new THREE.BoxGeometry(0.07, 0.24, 0.07),
+};
+const robots = [];
+
+function makeRobot(portal) {
+  const clip = new THREE.Plane();                    // orezanie na stene portálu
+  const clipping = { clippingPlanes: [clip] };
+  const mats = {
+    yellow: new THREE.MeshStandardMaterial({ color: 0xf2c12e, roughness: 0.5, metalness: 0.3, ...clipping }),
+    dark: new THREE.MeshStandardMaterial({ color: 0x30343c, roughness: 0.6, metalness: 0.4, ...clipping }),
+    eye: new THREE.MeshBasicMaterial({ color: 0x55eeff, ...clipping }),
+    bulb: new THREE.MeshBasicMaterial({ color: 0xff3344, ...clipping }),
+    gun: new THREE.MeshStandardMaterial({ color: 0x444a55, roughness: 0.4, metalness: 0.6, ...clipping }),
+  };
+  const group = new THREE.Group();
+  const parts = [];
+  const part = (geo, mat, parent, x, y, z) => {
+    const m = new THREE.Mesh(geo, mat);
+    m.position.set(x, y, z);
+    parent.add(m);
+    parts.push(m);
+    return m;
+  };
+  const pivot = (parent, x, y, z) => { const p = new THREE.Group(); p.position.set(x, y, z); parent.add(p); return p; };
+  const legL = pivot(group, 0.12, 0.44, 0), legR = pivot(group, -0.12, 0.44, 0);
+  for (const leg of [legL, legR]) {
+    part(GEO.leg, mats.dark, leg, 0, -0.19, 0);
+    part(GEO.foot, mats.yellow, leg, 0, -0.41, 0.03);
+  }
+  part(GEO.body, mats.yellow, group, 0, 0.65, 0);
+  part(GEO.chest, mats.dark, group, 0, 0.68, 0.16);
+  part(GEO.head, mats.yellow, group, 0, 0.99, 0);
+  part(GEO.visor, mats.dark, group, 0, 1.0, 0.135);
+  part(GEO.eye, mats.eye, group, 0.06, 1.0, 0.146);
+  part(GEO.eye, mats.eye, group, -0.06, 1.0, 0.146);
+  part(GEO.antenna, mats.dark, group, 0, 1.16, 0);
+  part(GEO.bulb, mats.bulb, group, 0, 1.23, 0);
+  const armL = pivot(group, 0.29, 0.83, 0), armR = pivot(group, -0.29, 0.83, 0);
+  part(GEO.arm, mats.yellow, armL, 0, -0.16, 0);
+  part(GEO.arm, mats.yellow, armR, 0, -0.16, 0);
+  armR.rotation.x = -Math.PI / 2;                    // pravá ruka mieri dopredu
+  part(GEO.gun, mats.gun, armR, 0, -0.4, 0);
+  const muzzle = pivot(armR, 0, -0.53, 0);
+
+  const n = portal.n;
+  const start = portal.base.clone().addScaledVector(n, portal.virtual ? 0 : -0.45);
+  start.y = floorY;
+  group.position.copy(start);
+  group.lookAt(start.clone().add(n));
+  // rovina na stene: ukáž len to, čo je pred ňou (v izbe)
+  clip.setFromNormalAndCoplanarPoint(n, portal.virtual ? start.clone().addScaledVector(n, -1) : portal.base);
+  if (portal.virtual) group.scale.setScalar(0.3);
+  scene.add(group);
+  const robot = { group, parts, mats, legL, legR, armL, armR, muzzle, clip, n: n.clone(),
+                  virtual: portal.virtual, hp: ROBOT_HP, state: 'exit', travel: 0,
+                  exitLen: portal.virtual ? 0.5 : 1.05, age: 0, walk: 0, flash: 0,
+                  fireIn: rand(FIRE_MIN, FIRE_MAX) * 0.7, charged: false, sideDir: 1, sideUntil: 0,
+                  sidePause: false };
+  for (const m of parts) m.userData.robot = robot;
+  robots.push(robot);
+  return robot;
+}
+
+const walkable = p => onFloor(p.x, p.z, 0.25) &&
+  !game.boxes.some(b => insideBox(new V3(p.x, floorY + 0.3, p.z), b, 0.25));
+
+// posun robota; keď by vošiel do nábytku alebo steny, skúsi aspoň kĺzať po jednej osi
+function tryMove(r, step, free) {
+  const pos = r.group.position;
+  for (const s of [step, new V3(step.x, 0, 0), new V3(0, 0, step.z)]) {
+    const p = pos.clone().add(s);
+    if (free || walkable(p)) { pos.copy(p); return true; }
+  }
+  return false;
+}
+
+function updateRobots(dt) {
+  const head = camera.position;
+  for (const r of robots) {
+    const g = r.group;
+    r.age += dt;
+    if (r.virtual) g.scale.setScalar(Math.min(1, 0.3 + r.age * 1.4));
+    let moving = false;
+    if (r.state === 'exit') {                        // vychádza z portálu rovno do izby
+      tryMove(r, r.n.clone().multiplyScalar(ROBOT_SPEED * dt), true);
+      r.travel += ROBOT_SPEED * dt;
+      moving = true;
+      if (r.travel >= r.exitLen) {
+        r.state = 'hunt';
+        r.clip.constant = 1000;                      // už je celý v izbe, orezanie netreba
+      }
+    } else {
+      const to = head.clone().sub(g.position).setY(0);
+      const dist = to.length();
+      g.lookAt(head.x, g.position.y, head.z);
+      const step = new V3();
+      if (dist > STOP_DIST) step.copy(to).normalize().multiplyScalar(ROBOT_SPEED * dt);
+      else {
+        if (gt > r.sideUntil) {
+          r.sideDir = Math.random() < 0.5 ? -1 : 1;
+          r.sideUntil = gt + rand(1, 2.5);
+          r.sidePause = Math.random() < 0.4;
+        }
+        if (!r.sidePause) step.set(-to.z, 0, to.x).normalize().multiplyScalar(r.sideDir * SIDE_SPEED * dt);
+      }
+      if (step.lengthSq() > 0) moving = tryMove(r, step, false);
+      // streľba: zbraň sa rozsvieti (varovanie), potom výstrel
+      r.fireIn -= dt;
+      const glow = r.fireIn < CHARGE_TIME ? 1 - Math.max(0, r.fireIn) / CHARGE_TIME : 0;
+      r.mats.gun.emissive.setRGB(glow, glow * 0.3, 0);
+      if (glow > 0 && !r.charged) { r.charged = true; SND.charge(); }
+      if (r.fireIn <= 0) {
+        robotFire(r);
+        r.fireIn = rand(FIRE_MIN, FIRE_MAX) / (1 + 0.08 * (game.wave - 1));
+        r.charged = false;
+      }
+    }
+    // chôdza: nohy a ľavá ruka sa kývu
+    if (moving) r.walk += dt * 8;
+    const swing = moving ? Math.sin(r.walk) * 0.5 : r.legL.rotation.x * 0.8;
+    r.legL.rotation.x = swing;
+    r.legR.rotation.x = -swing;
+    r.armL.rotation.x = -swing * 0.6;
+    if (r.flash > 0) {
+      r.flash -= dt;
+      r.mats.yellow.emissive.setScalar(r.flash > 0 ? 0.8 : 0);
+    }
+  }
+  // roboty sa od seba odtlačia, aby nestáli v sebe
+  for (let i = 0; i < robots.length; i++) {
+    for (let j = i + 1; j < robots.length; j++) {
+      const a = robots[i].group.position, b = robots[j].group.position;
+      const d = new V3(b.x - a.x, 0, b.z - a.z);
+      const len = d.length();
+      if (len > 0.001 && len < 0.6) {
+        d.multiplyScalar((0.6 - len) / len / 2);
+        if (robots[i].state !== 'exit') a.sub(d);
+        if (robots[j].state !== 'exit') b.add(d);
+      }
+    }
+  }
+}
+
+// ------------------------------------------------------------ strely robotov
+const bolts = [];
+const boltGeo = new THREE.SphereGeometry(0.045, 12, 8);
+function robotFire(r) {
+  const from = r.muzzle.getWorldPosition(new V3());
+  const target = camera.position.clone().add(new V3(rand(-1, 1), rand(-1, 0.5), rand(-1, 1)).multiplyScalar(AIM_ERROR));
+  const speed = Math.min(3.5, BOLT_SPEED + 0.12 * (game.wave - 1));
+  const mesh = new THREE.Mesh(boltGeo, new THREE.MeshBasicMaterial({ color: 0xff7722 }));
+  const glow = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTexture, color: 0xff5500, transparent: true,
+                                                           blending: THREE.AdditiveBlending, depthWrite: false }));
+  glow.scale.setScalar(0.25);
+  mesh.add(glow);
+  mesh.position.copy(from);
+  scene.add(mesh);
+  bolts.push({ mesh, vel: target.sub(from).normalize().multiplyScalar(speed), age: 0 });
+  SND.robotFire();
+}
+
+function removeBolt(b) {
+  scene.remove(b.mesh);
+  bolts.splice(bolts.indexOf(b), 1);
+}
+
+function updateBolts(dt) {
+  for (const b of [...bolts]) {
+    b.age += dt;
+    b.mesh.position.addScaledVector(b.vel, dt);
+    if (b.mesh.position.distanceTo(camera.position) < BOLT_HIT) { removeBolt(b); hurt(); continue; }
+    if (b.age > 6 || b.mesh.position.y < floorY) removeBolt(b);
+  }
+}
+
+// ------------------------------------------------------------ zásah teba
+const hurtSphere = new THREE.Mesh(new THREE.SphereGeometry(0.3, 16, 12),
+  new THREE.MeshBasicMaterial({ color: 0xff0000, transparent: true, opacity: 0, side: THREE.BackSide,
+                                depthTest: false, depthWrite: false }));
+hurtSphere.renderOrder = 20;
+scene.add(hurtSphere);
+
+function hurt() {
+  if (game.state !== 'play') return;
+  game.hearts--;
+  hurtSphere.material.opacity = 0.45;
+  SND.hurt();
+  for (const hand of hands) buzz(hand, 1.0, 200);
+  if (game.hearts <= 0) gameOver();
+}
+
+// ------------------------------------------------------------ rozpad a iskry
+const pieces = [];
+function die(r, dir) {
+  game.score += 100;
+  r.clip.constant = 1000;
+  r.mats.yellow.emissive.setScalar(0);
+  r.mats.gun.emissive.setScalar(0);
+  for (const m of r.parts) {
+    scene.attach(m);                                 // súčiastka ostane, kde bola, ale už sama
+    const box = m.geometry.boundingBox || (m.geometry.computeBoundingBox(), m.geometry.boundingBox);
+    const size = box.getSize(new V3());
+    pieces.push({ mesh: m, vel: dir.clone().setY(0).multiplyScalar(1.2).add(new V3(rand(-1, 1), rand(1, 2.8), rand(-1, 1))),
+                  spin: new V3(rand(-1, 1), rand(-1, 1), rand(-1, 1)).multiplyScalar(10),
+                  r: Math.min(size.x, size.y, size.z) / 2 + 0.005, rest: false });
+  }
+  while (pieces.length > MAX_PIECES) scene.remove(pieces.shift().mesh);
+  scene.remove(r.group);
+  robots.splice(robots.indexOf(r), 1);
+  burst(r.group.position.clone().setY(floorY + 0.7), 0xffcc33, 50, 2.0);
+  SND.boom();
+}
+
+const q = new THREE.Quaternion();
+function updatePieces(dt) {
+  for (const p of pieces) {
+    if (p.rest) continue;
+    p.vel.y -= 9.81 * dt;
+    p.mesh.position.addScaledVector(p.vel, dt);
+    const ang = p.spin.length();
+    if (ang > 0.01) {
+      q.setFromAxisAngle(p.spin.clone().divideScalar(ang), ang * dt);
+      p.mesh.quaternion.premultiply(q);
+    }
+    if (p.mesh.position.y - p.r < floorY) {          // odraz od podlahy
+      p.mesh.position.y = floorY + p.r;
+      if (p.vel.y < 0) p.vel.y *= -0.35;
+      p.vel.x *= 0.75;
+      p.vel.z *= 0.75;
+      p.spin.multiplyScalar(0.7);
+      if (p.vel.length() < 0.15) p.rest = true;
+    }
+  }
+}
+
+function clearPieces() {
+  for (const p of pieces.splice(0)) scene.remove(p.mesh);
+}
+
+const bursts = [];
+function burst(pos, color, n, speed) {
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+  const points = new THREE.Points(geo, new THREE.PointsMaterial({ color, size: 0.02, transparent: true,
+                                                                  blending: THREE.AdditiveBlending, depthWrite: false }));
+  points.position.copy(pos);
+  const vel = Array.from({ length: n }, () =>
+    new V3(Math.random() - 0.5, Math.random() - 0.3, Math.random() - 0.5).normalize()
+      .multiplyScalar(speed * rand(0.3, 1)));
+  scene.add(points);
+  bursts.push({ points, vel, age: 0 });
+}
+
+function updateBursts(dt) {
+  for (const b of [...bursts]) {
+    b.age += dt;
+    const a = b.points.geometry.attributes.position;
+    b.vel.forEach((v, i) => {
+      v.y -= 3 * dt;
+      a.setXYZ(i, a.getX(i) + v.x * dt, a.getY(i) + v.y * dt, a.getZ(i) + v.z * dt);
+    });
+    a.needsUpdate = true;
+    b.points.material.opacity = Math.max(0, 1 - b.age / 0.8);
+    if (b.age > 0.8) { scene.remove(b.points); bursts.splice(bursts.indexOf(b), 1); }
+  }
+}
+
+// ------------------------------------------------------------ ovládače a blastre
+const hands = [];
+const raycaster = new THREE.Raycaster();
+const robotMeshes = () => robots.flatMap(r => r.parts);
+
+function makeBlaster() {
+  const g = new THREE.Group();
+  const metal = new THREE.MeshStandardMaterial({ color: 0x5a6070, roughness: 0.4, metalness: 0.7 });
+  const body = new THREE.Mesh(new THREE.BoxGeometry(0.045, 0.055, 0.15), metal);
+  body.position.set(0, 0, -0.06);
+  const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 0.08, 12), metal);
+  barrel.rotation.x = Math.PI / 2;
+  barrel.position.set(0, 0.005, -0.17);
+  const tipGlow = new THREE.Mesh(new THREE.SphereGeometry(0.012, 12, 8), new THREE.MeshBasicMaterial({ color: 0x55eeff }));
+  tipGlow.position.set(0, 0.005, -0.21);
+  const handle = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.09, 0.04), metal);
+  handle.position.set(0, -0.05, 0.0);
+  handle.rotation.x = 0.3;
+  g.add(body, barrel, tipGlow, handle);
+  return g;
+}
+
+for (const i of [0, 1]) {
+  const controller = renderer.xr.getController(i);
+  const grip = renderer.xr.getControllerGrip(i);
+  const hand = { controller, grip, gamepad: null, side: '', firing: false, lastShot: -1 };
+  hands.push(hand);
+  controller.add(makeBlaster());
+  hand.tip = new THREE.Object3D();
+  hand.tip.position.set(0, 0.005, -0.22);
+  controller.add(hand.tip);
+  // zameriavač: tenká čiara z hlavne po prvý robot (alebo 5 m)
+  hand.sight = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new V3(), new V3(0, 0, -1)]),
+                              new THREE.LineBasicMaterial({ color: 0x55eeff, transparent: true, opacity: 0.4 }));
+  hand.tip.add(hand.sight);
+  controller.addEventListener('connected', e => {
+    hand.gamepad = e.data.gamepad;
+    hand.side = e.data.handedness;
+    if (hand.side === 'left') grip.add(help.mesh);
+  });
+  controller.addEventListener('disconnected', () => { hand.gamepad = null; hand.firing = false; });
+  controller.addEventListener('selectstart', () => {
+    if (menu.open) { menuClick(hand); return; }
+    hand.firing = true;
+  });
+  controller.addEventListener('selectend', () => { hand.firing = false; });
+  scene.add(controller);
+  scene.add(grip);
+}
+
+function buzz(hand, strength, ms) {
+  const act = hand.gamepad && hand.gamepad.hapticActuators && hand.gamepad.hapticActuators[0];
+  if (act && act.pulse) act.pulse(strength, ms);
+}
+
+function aim(hand) {
+  const o = hand.tip.getWorldPosition(new V3());
+  const d = new V3(0, 0, -1).transformDirection(hand.controller.matrixWorld);
+  return { o, d };
+}
+
+const beams = [];
+function shoot(hand) {
+  hand.lastShot = gt;
+  const { o, d } = aim(hand);
+  raycaster.set(o, d);
+  raycaster.far = 10;
+  const hit = raycaster.intersectObjects(robotMeshes(), false)[0];
+  let dist = hit ? hit.distance : 8;
+  // strela robota v ceste? (guľa s väčším polomerom, aby sa dala trafiť)
+  let boltHit = null;
+  for (const b of bolts) {
+    const v = b.mesh.position.clone().sub(o);
+    const along = v.dot(d);
+    if (along > 0 && along < dist && v.addScaledVector(d, -along).length() < 0.12) { dist = along; boltHit = b; }
+  }
+  const end = o.clone().addScaledVector(d, dist);
+  if (boltHit) {
+    removeBolt(boltHit);
+    game.score += 10;
+    burst(end, 0xff8833, 20, 1.0);
+    SND.boltDown();
+  } else if (hit) {
+    damage(hit.object.userData.robot, d, end);
+  }
+  const beam = new THREE.Line(new THREE.BufferGeometry().setFromPoints([o, end]),
+                              new THREE.LineBasicMaterial({ color: 0x88ffff, transparent: true }));
+  scene.add(beam);
+  beams.push({ beam, age: 0 });
+  SND.shoot();
+  buzz(hand, 0.3, 30);
+}
+
+function damage(r, dir, point) {
+  if (!r || !robots.includes(r)) return;
+  r.hp--;
+  r.flash = 0.12;
+  burst(point, 0xffee88, 15, 1.0);
+  SND.hit();
+  if (r.hp <= 0) die(r, dir);
+  else if (r.state !== 'exit') tryMove(r, dir.clone().setY(0).normalize().multiplyScalar(0.08), false);
+}
+
+function updateHands(dt) {
+  const meshes = robotMeshes();
+  for (const hand of hands) {
+    if (!hand.gamepad) continue;
+    if (hand.firing && !menu.open && game.state !== 'wait' && gt - hand.lastShot >= FIRE_EVERY) shoot(hand);
+    const { o, d } = aim(hand);
+    raycaster.set(o, d);
+    raycaster.far = 5;
+    const hit = raycaster.intersectObjects(meshes, false)[0];
+    hand.sight.scale.z = hit ? hit.distance : 5;
+    hand.sight.material.color.setHex(hit ? 0xff5566 : 0x55eeff);
+  }
+  for (const b of [...beams]) {
+    b.age += dt;
+    b.beam.material.opacity = Math.max(0, 1 - b.age / 0.08);
+    if (b.age > 0.08) { scene.remove(b.beam); beams.splice(beams.indexOf(b), 1); }
+  }
+}
+
+// ------------------------------------------------------------ vlny
+function newGame() {
+  for (const r of [...robots]) scene.remove(r.group);
+  robots.length = 0;
+  for (const b of [...bolts]) removeBolt(b);
+  for (const p of game.portals) scene.remove(p.group);
+  game.portals = [];
+  clearPieces();
+  Object.assign(game, { wave: 0, hearts: MAX_HEARTS, score: 0, toSpawn: 0, state: 'pause', newBest: false });
+  game.start.copy(camera.position);
+  game.nextWaveAt = gt + 4;
+  say(['Portály', 'Roboty prídu zo stien!', 'Strieľaj spúšťou'], 4);
+}
+
+function startWave() {
+  game.wave++;
+  game.boxes = furnitureBoxes();
+  const k = Math.min(3, 1 + Math.ceil(game.wave / 2));
+  game.portals = choosePortals(k).map(makePortal);
+  game.toSpawn = 2 + game.wave;
+  game.spawnAt = gt + 1.5;
+  game.state = 'play';
+  say([`Vlna ${game.wave}`, `${game.toSpawn} robotov`], 2, '#9cf');
+  SND.wave();
+}
+
+function updateWave() {
+  if (game.state === 'pause' && gt >= game.nextWaveAt) startWave();
+  if (game.state !== 'play') return;
+  const maxAlive = 3 + Math.floor(game.wave / 2);
+  if (game.toSpawn > 0 && gt >= game.spawnAt && robots.length < maxAlive && game.portals.length) {
+    makeRobot(game.portals[Math.floor(Math.random() * game.portals.length)]);
+    game.toSpawn--;
+    game.spawnAt = gt + rand(1.5, 3);
+  }
+  if (game.toSpawn === 0 && robots.length === 0) {   // vlna hotová
+    game.state = 'pause';
+    game.nextWaveAt = gt + 4;
+    for (const p of game.portals) p.closing = true;
+    const extra = game.hearts < MAX_HEARTS;
+    if (extra) game.hearts++;
+    say([`Vlna ${game.wave} hotová!`, extra ? '+1 srdce' : 'Výborne!'], 3, '#8f8');
+    SND.heart();
+  }
+}
+
+function gameOver() {
+  game.state = 'over';
+  for (const b of [...bolts]) removeBolt(b);
+  for (const p of game.portals) p.closing = true;
+  for (const r of robots) r.mats.gun.emissive.setScalar(0);
+  game.newBest = game.score > bestScore();
+  if (game.newBest) localStorage.setItem(BEST_KEY, String(game.score));
+  say(['Koniec hry', `Skóre ${game.score} · vlna ${game.wave}${game.newBest ? ' · rekord!' : ''}`,
+       'Y → Nová hra'], Infinity, '#ffcc66');
+  SND.over();
+}
+
+// ------------------------------------------------------------ menu (Y)
+const MENU_ITEMS = [['Pokračovať', 'resume'], ['Nová hra', 'new'], ['Zakrývanie: …', 'occlusion'], ['Koniec', 'quit']];
+const menuLabel = (label, action) => action === 'occlusion' ? `Zakrývanie: ${occlusionText()}` : label;
+const menu = { open: false, hover: -1 };
+menu.panel = makePanel(0.5, 0.5, 640, (g, w, h) => {
+  g.clearRect(0, 0, w, h);
+  roundRect(g, 0, 0, w, h, 30, 'rgba(20, 30, 50, 0.9)');
+  g.fillStyle = '#fff';
+  g.font = 'bold 48px sans-serif';
+  g.textAlign = 'center';
+  g.fillText('Menu', w / 2, 75);
+  MENU_ITEMS.forEach(([label, action], i) => {
+    const r = itemRect(i, w, h);
+    roundRect(g, r.x, r.y, r.w, r.h, 18, i === menu.hover ? '#3a8ee6' : 'rgba(255,255,255,0.12)');
+    g.fillStyle = '#fff';
+    g.font = '40px sans-serif';
+    g.fillText(menuLabel(label, action), w / 2, r.y + r.h / 2 + 14);
+  });
+  g.textAlign = 'left';
+});
+function itemRect(i, w, h) {
+  return { x: w * 0.1, y: h * 0.2 + i * h * 0.19, w: w * 0.8, h: h * 0.15 };
+}
+menu.panel.mesh.visible = false;
+scene.add(menu.panel.mesh);
+
+function openMenu() {
+  inFront(menu.panel.mesh, 0.8, -0.1);
+  menu.panel.mesh.visible = true;
+  menu.open = true;
+  for (const hand of hands) hand.firing = false;
+}
+function closeMenu() {
+  menu.open = false;
+  menu.panel.mesh.visible = false;
+}
+
+function pointedItem(hand) {
+  const { o, d } = aim(hand);
+  raycaster.set(o, d);
+  raycaster.far = 5;
+  const hit = raycaster.intersectObject(menu.panel.mesh)[0];
+  if (!hit) return -1;
+  const { width: w, height: h } = menu.panel.canvas;
+  const x = hit.uv.x * w, y = (1 - hit.uv.y) * h;
+  return MENU_ITEMS.findIndex((_, i) => {
+    const r = itemRect(i, w, h);
+    return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+  });
+}
+
+function menuClick(hand) {
+  const i = pointedItem(hand);
+  if (i < 0) return;
+  buzz(hand, 0.5, 40);
+  const action = MENU_ITEMS[i][1];
+  if (action === 'resume') closeMenu();
+  if (action === 'new') { closeMenu(); if (game.state !== 'wait') newGame(); }
+  if (action === 'occlusion') occlusion.on = !occlusion.on;
+  if (action === 'quit') { closeMenu(); renderer.xr.getSession().end(); }
+}
+
+let yWas = false;
+function menuButton() {
+  const left = hands.find(h => h.side === 'left');
+  const b = left && left.gamepad && left.gamepad.buttons[5];
+  const pressed = !!(b && b.pressed);
+  if (pressed && !yWas) menu.open ? closeMenu() : openMenu();
+  yWas = pressed;
+}
+
+function updateMenu() {
+  let hover = -1;
+  for (const hand of hands) {
+    const i = pointedItem(hand);
+    if (i >= 0) hover = i;
+  }
+  menu.hover = hover;
+  menu.panel.refresh(`${hover} ${occlusionText()}`);
+}
+
+// ------------------------------------------------------------ zakrývanie
+const occlusion = { on: true };
+function occlusionText() {
+  if (!renderer.xr.isPresenting) return occlusion.on ? 'zap' : 'vyp';
+  if (!renderer.xr.hasDepthSensing()) return 'nejde';
+  return occlusion.on ? 'zap' : 'vyp';
+}
+function updateOcclusion() {
+  const mesh = renderer.xr.isPresenting && renderer.xr.getDepthSensingMesh();
+  if (!mesh) return;
+  mesh.material.colorWrite = false;
+  mesh.visible = occlusion.on;
+}
+
+// ------------------------------------------------------------ slučka
+const clock = new THREE.Clock();
+let xrTime = 0;
+function resetAll() {
+  for (const r of [...robots]) scene.remove(r.group);
+  robots.length = 0;
+  for (const b of [...bolts]) removeBolt(b);
+  for (const p of game.portals) scene.remove(p.group);
+  game.portals = [];
+  clearPieces();
+  game.state = 'wait';
+}
+
+renderer.setAnimationLoop((time, frame) => {
+  if (frame) updateRoom(frame);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  if (renderer.xr.isPresenting) {
+    xrTime += dt;
+    menuButton();
+  } else {
+    xrTime = 0;
+    if (game.state !== 'wait') resetAll();
+    if (menu.open) closeMenu();
+    msg.panel.mesh.visible = false;
+  }
+  if (menu.open) updateMenu();
+  else if (game.state !== 'wait') {
+    gt += dt;
+    updateWave();
+    if (game.state === 'play') { updateRobots(dt); updateBolts(dt); }
+    updatePortals(dt);
+    updatePieces(dt);
+    updateBursts(dt);
+  }
+  updateHands(dt);
+  hurtSphere.position.copy(camera.position);
+  hurtSphere.material.opacity = Math.max(0, hurtSphere.material.opacity - dt * 1.5);
+  if (msg.panel.mesh.visible && gt > msg.until) msg.panel.mesh.visible = false;
+  help.refresh(`${game.state} ${game.wave} ${game.score} ${game.hearts} ${game.walls} ${occlusionText()}`);
+  updateOcclusion();
+  renderer.render(scene, camera);
+  if (renderer.xr.isPresenting && game.state === 'wait' && xrTime > ROOM_WAIT &&
+      camera.position.lengthSq() > 0) {
+    game.walls = findWalls().walls.length;
+    newGame();
+  }
+});
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>
