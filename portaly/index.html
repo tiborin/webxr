@@ -38,13 +38,14 @@
 <body>
 <p><a href="../" style="color:#9cf">← späť na zoznam</a></p>
 <p>Portály: roboty vychádzajú zo stien tvojej izby, ty ich strieľaš. Otvor v prehliadači v Queste a stlač tlačidlo dole.
-   <small>(verzia 4)</small></p>
+   <small>(verzia 5)</small></p>
 <script type="module">
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 const V3 = THREE.Vector3;
 
 // ------------------------------------------------------------ nastavenia
-const VERSION = 'v4';
+const VERSION = 'v5';
 const MAX_HEARTS = 5;
 const ROBOT_HP = 2;          // koľko zásahov robot vydrží
 const ROBOT_SPEED = 0.45;    // m/s, keď vychádza z portálu
@@ -68,6 +69,7 @@ const BOSS_NEAR = 3.5, BOSS_FAR = 8.0;   // boss sa drží ďalej od teba
 const BOSS_FIRE = 2.4;       // s medzi útokmi bossa
 const SHELL_HP = 3;          // veľká guľa bossa: toľko zásahov ju zostrelí
 const SHELL_SPEED = 1.3;
+const BIG_PORTAL = 2.7;       // veľký portál bossa je toľkokrát väčší (boss z Továrne meria 2,9 m)
 const PORTAL_Y = 0.72;       // stred portálu nad podlahou
 const MAX_PIECES = 300;      // súčiastky na zemi (najstaršie zmiznú)
 const ROOM_WAIT = 1.5;       // po štarte počkaj na izbu (s)
@@ -473,8 +475,8 @@ function makePortal(spot, big = false) {
   group.scale.setScalar(0.01);
   scene.add(group);
   SND.portal();
-  if (big) group.position.y = floorY + PORTAL_R * 2 + 0.05;       // veľký portál stojí na zemi
-  return { ...spot, group, disc, open: 0, closing: false, size: big ? 2 : 1, big };
+  if (big) group.position.y = floorY + PORTAL_R * BIG_PORTAL + 0.05;   // veľký portál stojí na zemi
+  return { ...spot, group, disc, open: 0, closing: false, size: big ? BIG_PORTAL : 1, big };
 }
 
 // portál stojí PORTAL_DEPTH_MIN..MAX za niektorou stenou, otočený k tebe; bez stien okolo teba
@@ -549,6 +551,73 @@ const GEO = {
   plate: new THREE.BoxGeometry(0.16, 0.06, 0.2),
 };
 const SHIELD_GEO = new THREE.SphereGeometry(0.75, 24, 16);
+
+// Boss z Továrne: tvoj model z Blendera (boss.glb, skutočná veľkosť 2,9 m, predok +z, 20 dielov
+// s farbami vo vrcholoch). Každý diel je samostatná súčiastka (pri rozpade); jasné sýte plochy
+// (reaktor, jadro, oko, hroty rakiet) svietia. Kým sa súbor nenačíta (alebo keď chýba), boss je
+// červený krabicový robot.
+let bossModel = null;
+new GLTFLoader().load('boss.glb', gltf => {
+  const parts = new Map();
+  gltf.scene.updateMatrixWorld(true);
+  gltf.scene.traverse(o => { if (o.isMesh) parts.set(o.name, o.geometry.clone().applyMatrix4(o.matrixWorld)); });
+  const c = new THREE.Color();
+  const split = new Map();                           // meno -> { center, lit, glow }
+  for (const [name, geo] of parts) {
+    const g = geo.index ? geo.toNonIndexed() : geo;
+    g.computeBoundingBox();
+    const center = g.boundingBox.getCenter(new V3());
+    g.translate(-center.x, -center.y, -center.z);
+    const pos = g.attributes.position, col = g.attributes.color;
+    const lit = [], glow = [];
+    for (let t = 0; t < pos.count; t += 3) {        // trojuholník svieti, keď je jeho farba jasná a sýta
+      c.fromBufferAttribute(col, t).convertLinearToSRGB();
+      const hi = Math.max(c.r, c.g, c.b), lo = Math.min(c.r, c.g, c.b);
+      (hi > 0.75 && hi - lo > 0.45 ? glow : lit).push(t);
+    }
+    const pick = list => {
+      if (!list.length) return null;
+      const out = new THREE.BufferGeometry();
+      for (const key of ['position', 'color']) {
+        const a = g.attributes[key], n = a.itemSize;
+        const arr = new Float32Array(list.length * 3 * n);
+        list.forEach((t, i) => { for (let k = 0; k < 3 * n; k++) arr[i * 3 * n + k] = a.getComponent(t + Math.floor(k / n), k % n); });
+        out.setAttribute(key, new THREE.BufferAttribute(arr, n));
+      }
+      out.computeVertexNormals();
+      return out;
+    };
+    split.set(name, { center, lit: pick(lit), glow: pick(glow) });
+  }
+  bossModel = split;
+}, undefined, () => { bossModel = null; });
+
+// diely bossa z modelu do skupiny robota; nohy na pivotoch v bokoch (kráča), vráti, čo makeRobot potrebuje
+function buildBossModel(group, mats, clipping) {
+  const glowMat = new THREE.MeshBasicMaterial({ vertexColors: true, ...clipping });
+  const parts = [], hits = [];
+  const pivot = (x, y, z) => { const p = new THREE.Group(); p.position.set(x, y, z); group.add(p); return p; };
+  const legL = pivot(-0.38, 1.2, 0), legR = pivot(0.38, 1.2, 0);
+  const named = {};
+  for (const [name, { center, lit, glow }] of bossModel) {
+    const gun = /^(gatling|cannon)/.test(name);
+    const parent = /_L$/.test(name) && /^(leg|shin|foot)/.test(name) ? legL
+                 : /_R$/.test(name) && /^(leg|shin|foot)/.test(name) ? legR : group;
+    const m = new THREE.Mesh(lit || glow, lit ? (gun ? mats.gun : mats.yellow) : glowMat);   // celý svietiaci diel
+    m.position.copy(center).sub(parent.position);
+    parent.add(m);
+    if (lit && glow) { const gm = new THREE.Mesh(glow, glowMat); m.add(gm); hits.push(gm); }
+    hits.push(m);
+    parts.push(m);
+    named[name] = m;
+  }
+  // ústia: predok hlavne gatlingu a kanóna (diely sú vycentrované, predok = +z)
+  const muzzleOf = (m, len) => { const p = new THREE.Group(); p.position.set(0, 0, len); m.add(p); return p; };
+  const gatling = named.gatling_barrels ? muzzleOf(named.gatling_barrels, 0.5) : pivot(-0.85, 1.0, 1.7);
+  const cannon = named.cannon ? muzzleOf(named.cannon, 0.95) : pivot(0.85, 1.0, 1.9);
+  return { parts, hits, legL, legR, armL: new THREE.Group(), armR: new THREE.Group(), muzzle: gatling,
+           volley: [gatling], shellGuns: [cannon], barrels: named.gatling_barrels || null };
+}
 const robots = [];
 
 function makeRobot(portal, boss = false) {
@@ -562,6 +631,12 @@ function makeRobot(portal, boss = false) {
     gun: new THREE.MeshStandardMaterial({ color: 0x444a55, roughness: 0.4, metalness: 0.6, ...clipping }),
   };
   const group = new THREE.Group();
+  if (boss && bossModel) {                           // boss z Továrne (tvoj model)
+    mats.yellow = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.55, metalness: 0.35, ...clipping });
+    mats.gun = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.45, metalness: 0.5, ...clipping });
+    return finishRobot(portal, true, group, mats, clip, buildBossModel(group, mats, clipping),
+                       { scale: 1, back: 1.9, exitLen: 2.8, radius: 1.1, height: 2.9, stride: 3.5 });
+  }
   const parts = [];
   const part = (geo, mat, parent, x, y, z) => {
     const m = new THREE.Mesh(geo, mat);
@@ -600,35 +675,43 @@ function makeRobot(portal, boss = false) {
     }
   }
 
-  const scale = boss ? BOSS_SCALE : 1;
+  const s = boss ? BOSS_SCALE : 1;
+  return finishRobot(portal, boss, group, mats, clip,
+                     { parts, hits: parts, legL, legR, armL, armR, muzzle, volley: cannons, shellGuns: cannons, barrels: null },
+                     { scale: s, back: 0.45 * s, exitLen: 1.05 * s, radius: boss ? 0.8 : 0.3, height: 1.25 * s, stride: 8 });
+}
+
+// spoločné pre krabicového robota aj bossa z modelu: postav ho do portálu, štít, ukazovateľ zdravia
+function finishRobot(portal, boss, group, mats, clip, body, size) {
   const n = portal.n;
-  const start = portal.base.clone().addScaledVector(n, -0.45 * scale);
+  const start = portal.base.clone().addScaledVector(n, -size.back);
   start.y = floorY;
   group.position.copy(start);
   group.lookAt(start.clone().add(n));
-  group.scale.setScalar(scale);
+  group.scale.setScalar(size.scale);
   // rovina v portáli: ukáž len to, čo už z neho vyšlo
   clip.setFromNormalAndCoplanarPoint(n, portal.base);
   scene.add(group);
-  const robot = { group, parts, mats, legL, legR, armL, armR, muzzle, clip, n: n.clone(), portal,
-                  hp: ROBOT_HP, state: 'exit', travel: 0, exitLen: 1.05 * scale, walk: 0, flash: 0,
+  const robot = { group, mats, clip, n: n.clone(), portal, ...body,
+                  hp: ROBOT_HP, state: 'exit', travel: 0, exitLen: size.exitLen, walk: 0, flash: 0,
                   fireIn: rand(FIRE_MIN, FIRE_MAX) * 0.7, charged: false,
                   goal: null, waitUntil: 0, near: KEEP_MIN, far: KEEP_MAX, biasNear: true,
-                  speed: ROAM_SPEED, radius: 0.3, boss };
+                  speed: ROAM_SPEED, radius: size.radius, height: size.height, stride: size.stride, boss };
   if (boss) {
     const hp = BOSS_HP + 10 * (Math.floor(game.wave / BOSS_EVERY) - 1);
-    Object.assign(robot, { hp, maxHp: hp, cannons, attack: 0, raged: false, guards: [], radius: 0.8,
+    Object.assign(robot, { hp, maxHp: hp, attack: 0, raged: false, guards: [],
                            near: BOSS_NEAR, far: BOSS_FAR, biasNear: false, speed: BOSS_SPEED,
-                           fireIn: BOSS_FIRE });
+                           fireIn: BOSS_FIRE, spin: 0 });
     robot.shield = new THREE.Mesh(SHIELD_GEO, new THREE.MeshBasicMaterial({
       color: 0x55aaff, transparent: true, opacity: 0.25, depthWrite: false }));
-    robot.shield.position.y = 0.7;
+    robot.shield.position.y = size.height * 0.56 / size.scale;
+    robot.shield.scale.setScalar(size.height * 0.6 / 0.75 / size.scale);
     robot.shield.visible = false;
     group.add(robot.shield);
     robot.bar = makeBar();
     scene.add(robot.bar.group);
   }
-  for (const m of parts) m.userData.robot = robot;
+  for (const m of robot.hits) m.userData.robot = robot;
   robots.push(robot);
   return robot;
 }
@@ -730,13 +813,17 @@ function updateRobots(dt) {
     if (r.boss) {
       r.shield.visible = shielded(r);
       r.shield.rotation.y += dt;
-      r.bar.group.position.copy(g.position).setY(floorY + 2.55);
+      r.bar.group.position.copy(g.position).setY(floorY + r.height + 0.3);
+      if (r.barrels) {                               // gatling sa roztočí pri nabíjaní a salve
+        r.spin = Math.max(r.spin - dt * 6, r.fireIn < CHARGE_TIME * 2 ? 18 : 1.5);
+        r.barrels.rotation.z += r.spin * dt;
+      }
       r.bar.group.quaternion.copy(camera.quaternion);
       r.bar.fill.scale.x = Math.max(0.001, r.hp / r.maxHp);
       r.bar.fill.material.color.setHex(shielded(r) ? 0x55aaff : 0xff3344);
     }
     // chôdza: nohy a ľavá ruka sa kývu
-    if (moving) r.walk += dt * 8;
+    if (moving) r.walk += dt * r.stride;
     const swing = moving ? Math.sin(r.walk) * 0.5 : r.legL.rotation.x * 0.8;
     r.legL.rotation.x = swing;
     r.legR.rotation.x = -swing;
@@ -789,9 +876,10 @@ function bossAttack(r) {
   const side = new V3(0, 1, 0).cross(camera.position.clone().sub(r.group.position).setY(0).normalize());
   if (r.attack % 2 === 0) {
     [-0.6, 0, 0.6].forEach((o, i) =>
-      robotFire(r, r.cannons[i % 2].getWorldPosition(new V3()), side.clone().multiplyScalar(o)));
+      robotFire(r, r.volley[i % r.volley.length].getWorldPosition(new V3()), side.clone().multiplyScalar(o)));
+    if (r.barrels) r.spin = 30;
   } else {
-    robotFire(r, r.cannons[r.attack % 4 === 1 ? 0 : 1].getWorldPosition(new V3()), new V3(), true);
+    robotFire(r, r.shellGuns[(r.attack >> 1) % r.shellGuns.length].getWorldPosition(new V3()), new V3(), true);
   }
   r.attack++;
   r.fireIn = rand(0.8, 1.2) * BOSS_FIRE * (r.raged ? 0.7 : 1);
@@ -847,7 +935,7 @@ function die(r, dir) {
   while (pieces.length > MAX_PIECES) scene.remove(pieces.shift().mesh);
   scene.remove(r.group);
   robots.splice(robots.indexOf(r), 1);
-  burst(r.group.position.clone().setY(floorY + 0.7 * (r.boss ? BOSS_SCALE : 1)), 0xffcc33, r.boss ? 200 : 50,
+  burst(r.group.position.clone().setY(floorY + r.height * 0.55), 0xffcc33, r.boss ? 200 : 50,
         r.boss ? 3.5 : 2.0);
   SND.boom();
   if (r.boss) {
@@ -915,7 +1003,7 @@ function updateBursts(dt) {
 // ------------------------------------------------------------ ovládače a blastre
 const hands = [];
 const raycaster = new THREE.Raycaster();
-const robotMeshes = () => robots.flatMap(r => r.parts);
+const robotMeshes = () => robots.flatMap(r => r.hits);
 
 function makeBlaster() {
   const g = new THREE.Group();
@@ -1264,6 +1352,10 @@ renderer.setAnimationLoop((time, frame) => {
     newGame();
   }
 });
+
+// pre testy bez headsetu
+window.portaly = { renderer, game, robots, bolts, pieces, makePortal, makeRobot, damage, camera, scene, get bossModel() { return bossModel; },
+                   step: dt => { gt += dt; updateRobots(dt); updateBolts(dt); updatePieces(dt); } };
 
 window.addEventListener('resize', () => {
   camera.aspect = window.innerWidth / window.innerHeight;
