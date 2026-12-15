@@ -1,0 +1,1112 @@
+<!DOCTYPE html>
+<!--
+  Plumber – WebXR verzia v zmiešanej realite (prepis games/plumber, logika v logic.js, úrovne v levels.js).
+  Postav potrubie od čerpadla k nádržiam a pusti vodu; každý voľný koniec strieka.
+    pravá ruka       drží vybraný diel; zapadne do bunky, kam siahneš
+    pravá spúšť      vložiť diel / otvoriť-zavrieť ventil      pravý grip   vziať diel späť
+    pravá páčka      ←→ otočiť diel, ↑↓ preklopiť ho          A / B        ďalší / predošlý diel
+    X                pustiť / zastaviť vodu                     Y            menu
+    ľavá páčka ←→    otočiť celú plochu (po 30°)
+  Veľkosť (menu): „stôl“ = celá úroveň ako model na skutočnom stole zo Space Setupu (bunka TABLE_CELL),
+  „izba“ = skutočná veľkosť ako v Python verzii (bunka 40 cm) na podlahe pred tebou. Okolo plochy
+  normálne chodíš. Postup (odomknuté úrovne) sa ukladá v prehliadači (localStorage).
+
+  Plocha je jedna skupina (boardRoot) v jednotkách Python verzie (CELL = 0,4); pri stole ju zmenšíme.
+-->
+<html lang="sk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Plumber – WebXR</title>
+  <style>body { margin: 0; background: #222; color: #eee; font-family: sans-serif; }
+         p { padding: 1em; }</style>
+  <script type="importmap">
+    { "imports": {
+        "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/" } }
+  </script>
+</head>
+<body>
+<p><a href="../" style="color:#9cf">← späť na zoznam</a></p>
+<p>Plumber: postav potrubie od čerpadla k nádržiam na stole alebo v izbe. Otvor v prehliadači v Queste a stlač tlačidlo dole.
+   <small>(verzia 1)</small></p>
+<script type="module">
+import * as THREE from 'three';
+import * as L from './logic.js';
+const V3 = THREE.Vector3;
+const { LEVELS, NAMES, key } = L;
+
+// ------------------------------------------------------------ nastavenia
+const VERSION = 'v1';
+const CELL = 0.4;                // bunka v jednotkách plochy (ako v Pythone)
+const TABLE_CELL = 0.11;         // pri „stole“ má bunka v skutočnosti 11 cm
+const GRID_GAP = 0.6;            // „izba“: plocha začína takto pred tebou
+const PIPE_R = 0.05, FLANGE_R = 0.068, JOINT_R = 0.072;
+const PIPE_R_S = 0.03, FLANGE_R_S = 0.045;
+const ELBOW_REACH = 0.13;
+const HAND_REACH = { stol: 0.07, izba: 0.12 };   // diel je takto pred ovládačom (m)
+const WON_MENU_DELAY = 2.5;
+const ROOM_WAIT = 1.5;           // po štarte počkaj na stoly zo Space Setupu (s)
+const TURN_STEP = Math.PI / 6;   // ľavá páčka otočí plochu o 30°
+const UNLOCK_KEY = 'plumber-unlocked', MODE_KEY = 'plumber-mode';
+
+const C = {
+  FLOOR_A: [0.36, 0.37, 0.39], FLOOR_B: [0.31, 0.32, 0.34],
+  OBSTACLE: [0.55, 0.52, 0.48], OBSTACLE_TOP: [0.64, 0.61, 0.57],
+  COPPER: [0.80, 0.48, 0.26], COPPER_WET: [0.35, 0.60, 0.95],
+  STEEL: [0.55, 0.58, 0.62], STEEL_WET: [0.32, 0.55, 0.90],
+  FLANGE: [0.45, 0.30, 0.18], VALVE_OPEN: [0.25, 0.85, 0.35], VALVE_CLOSED: [0.95, 0.20, 0.15],
+  BRASS: [0.85, 0.68, 0.25], ARROW: [0.08, 0.10, 0.16], CAP: [0.62, 0.22, 0.18],
+  VESSEL: [0.66, 0.69, 0.72], VESSEL_BAND: [0.48, 0.50, 0.54],
+  NOZZLE_IN: [0.20, 0.45, 1.00], NOZZLE_OUT: [0.20, 0.80, 0.30], NOZZLE_DRAIN: [0.90, 0.20, 0.15],
+  GAUGE_GLASS: [0.80, 0.86, 0.92], PUMP_BODY: [0.15, 0.35, 0.75], PUMP_MOTOR: [0.25, 0.27, 0.30],
+  TANK_BODY: [0.70, 0.72, 0.75], TANK_RIM: [0.45, 0.47, 0.50], SOURCE_RIM: [0.20, 0.45, 1.00],
+  WATER: [0.20, 0.50, 1.00],
+  GHOST_OK: [0.30, 1.00, 0.45], GHOST_BAD: [1.00, 0.30, 0.25], GHOST_EDIT: [1.00, 0.85, 0.30],
+};
+
+// ------------------------------------------------------------ renderer, tlačidlo, scéna
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+document.body.appendChild(renderer.domElement);
+
+let audio = null;
+const button = document.createElement('button');
+button.textContent = `START AR (${VERSION})`;
+button.style.cssText = 'position:absolute; bottom:20px; left:50%; transform:translateX(-50%);' +
+                       'padding:16px 32px; font-size:20px; border-radius:8px;';
+document.body.appendChild(button);
+button.onclick = async () => {
+  const current = renderer.xr.getSession();
+  if (current) { current.end(); return; }
+  audio = audio || new AudioContext();
+  audio.resume();
+  try {
+    const session = await navigator.xr.requestSession('immersive-ar', {
+      requiredFeatures: ['local-floor'], optionalFeatures: ['plane-detection', 'mesh-detection'] });
+    await renderer.xr.setSession(session);
+    button.textContent = 'STOP AR';
+    session.addEventListener('end', () => { button.textContent = `START AR (${VERSION})`; });
+  } catch (e) {
+    button.textContent = 'AR nejde: ' + e.message;
+  }
+};
+if (!navigator.xr) button.textContent = 'Tento prehliadač nevie WebXR (HTTPS?)';
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.01, 50);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 1.6));
+const sun = new THREE.DirectionalLight(0xffffff, 1.8);
+sun.position.set(0.35, 1.0, 0.5);
+scene.add(sun);
+
+// ------------------------------------------------------------ zvuky (vyrobené, žiadne súbory)
+let noiseBuffer = null;
+function noiseBuf() {
+  if (!noiseBuffer) {
+    noiseBuffer = audio.createBuffer(1, audio.sampleRate * 2, audio.sampleRate);
+    const d = noiseBuffer.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  }
+  return noiseBuffer;
+}
+function tone(freq, dur, vol = 0.2, type = 'sine', delay = 0, decay = 6) {
+  if (!audio) return;
+  const t0 = audio.currentTime + delay;
+  const o = audio.createOscillator(), g = audio.createGain();
+  o.type = type;
+  o.frequency.value = freq;
+  g.gain.setValueAtTime(0.0001, t0);
+  g.gain.exponentialRampToValueAtTime(vol, t0 + 0.005);
+  g.gain.setTargetAtTime(0.0001, t0 + 0.005, dur / decay);
+  o.connect(g).connect(audio.destination);
+  o.start(t0);
+  o.stop(t0 + dur + 0.1);
+}
+function sweep(f0, f1, dur, vol = 0.15, type = 'sine') {
+  if (!audio) return;
+  const t0 = audio.currentTime;
+  const o = audio.createOscillator(), g = audio.createGain();
+  o.type = type;
+  o.frequency.setValueAtTime(f0, t0);
+  o.frequency.exponentialRampToValueAtTime(f1, t0 + dur);
+  g.gain.setValueAtTime(vol, t0);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  o.connect(g).connect(audio.destination);
+  o.start(t0);
+  o.stop(t0 + dur + 0.05);
+}
+function noise(dur, vol, cutoff) {
+  if (!audio) return;
+  const t0 = audio.currentTime;
+  const src = audio.createBufferSource(), f = audio.createBiquadFilter(), g = audio.createGain();
+  src.buffer = noiseBuf();
+  f.type = 'lowpass';
+  f.frequency.value = cutoff;
+  g.gain.setValueAtTime(vol, t0);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  src.connect(f).connect(g).connect(audio.destination);
+  src.start(t0);
+  src.stop(t0 + dur);
+}
+const water = { src: null };
+function waterStart() {
+  if (!audio || water.src) return;
+  const src = audio.createBufferSource(), f = audio.createBiquadFilter(), g = audio.createGain();
+  src.buffer = noiseBuf();
+  src.loop = true;
+  f.type = 'lowpass';
+  f.frequency.value = 900;
+  g.gain.value = 0.12;
+  src.connect(f).connect(g).connect(audio.destination);
+  src.start();
+  water.src = src;
+}
+function waterStop() {
+  if (water.src) { water.src.stop(); water.src = null; }
+}
+const clank = pitch => { [[620, 0.12], [1530, 0.07], [2810, 0.04]].forEach(([f, v]) => tone(f * pitch, 0.35, v, 'sine', 0, 9));
+                         noise(0.02, 0.15, 4000); };
+const SND = {
+  place: () => clank(1.0), remove: () => clank(0.8),
+  rotate: () => sweep(1800, 1500, 0.035, 0.05, 'triangle'), select: () => sweep(1800, 1500, 0.035, 0.05, 'triangle'),
+  valve_open: () => sweep(500, 900, 0.25, 0.1, 'triangle'), valve_close: () => sweep(900, 500, 0.25, 0.1, 'triangle'),
+  fail: () => sweep(150, 120, 0.15, 0.08, 'square'),
+  leak: () => noise(1.2, 0.25, 6000), tank: () => noise(0.6, 0.3, 1500),
+  won: () => [392, 494, 587, 784].forEach((f, i) => tone(f, 0.25, 0.15, 'triangle', i * 0.2, 3)),
+  failed: () => [392, 330, 262, 196].forEach((f, i) => tone(f, 0.25, 0.15, 'triangle', i * 0.2, 3)),
+};
+function playEvents(events) {
+  for (const [name, detail] of events) {
+    if (name === 'water_start') waterStart();
+    else if (name === 'water_stop' || name === 'won' || name === 'failed') { waterStop(); if (SND[name]) SND[name](); }
+    else if (name === 'valve') (detail ? SND.valve_open : SND.valve_close)();
+    else if (SND[name]) SND[name]();
+  }
+}
+
+// vibrácie: meno udalosti -> (ruky, sekundy, sila)
+const HAPTICS = { place: ['r', 0.08, 0.7], remove: ['r', 0.06, 0.5], rotate: ['r', 0.025, 0.35],
+                  select: ['r', 0.025, 0.35], valve: ['r', 0.12, 0.6], fail: ['r', 0.05, 0.3],
+                  leak: ['lr', 0.3, 0.8], tank: ['lr', 0.15, 0.5], won: ['lr', 0.8, 1.0],
+                  failed: ['lr', 0.5, 0.8], menu: ['r', 0.03, 0.5] };
+function buzz(name) {
+  const h = HAPTICS[name];
+  if (!h) return;
+  for (const hand of hands) {
+    if (!hand.gamepad || !h[0].includes(hand.side[0])) continue;
+    const act = hand.gamepad.hapticActuators && hand.gamepad.hapticActuators[0];
+    if (act && act.pulse) act.pulse(h[2], h[1] * 1000);
+  }
+}
+
+// ------------------------------------------------------------ materiály a tvary (meshes.py)
+const colorOf = c => new THREE.Color().setRGB(c[0], c[1], c[2], THREE.SRGBColorSpace);
+const matCache = new Map();
+// spec: 'metal' | 'water' | 'room'; ghost = priesvitný „duch“ v ruke
+function mat(c, spec = 'metal', ghost = false, double = false) {
+  const k = `${c}|${spec}|${ghost}|${double}`;
+  if (!matCache.has(k)) {
+    const m = new THREE.MeshStandardMaterial({
+      color: colorOf(c), metalness: spec === 'metal' ? 0.35 : 0.0, roughness: spec === 'water' ? 0.15 : spec === 'metal' ? 0.4 : 0.85,
+      transparent: ghost, opacity: ghost ? 0.45 : 1, depthWrite: !ghost,
+      side: double ? THREE.DoubleSide : THREE.FrontSide });
+    matCache.set(k, m);
+  }
+  return matCache.get(k);
+}
+
+const geoCache = new Map();
+function cylGeo(r0, r1, sides, open) {
+  const k = `c${r0}|${r1}|${sides}|${open}`;
+  if (!geoCache.has(k)) geoCache.set(k, new THREE.CylinderGeometry(r1, r0, 1, sides, 1, open));
+  return geoCache.get(k);
+}
+const UP = new V3(0, 1, 0);
+const vec = a => (a instanceof V3 ? a.clone() : new V3(a[0], a[1], a[2]));
+
+// valec od p0 po p1 (r pri p0, r1 pri p1)
+function cylinder(g, p0, p1, r, m, { r1 = r, sides = 12, caps = true } = {}) {
+  const a = vec(p0), b = vec(p1);
+  const d = b.clone().sub(a);
+  const len = d.length();
+  if (len < 1e-6) return;
+  const mesh = new THREE.Mesh(cylGeo(r, r1, sides, !caps), m);
+  mesh.position.copy(a).add(b).multiplyScalar(0.5);
+  mesh.quaternion.setFromUnitVectors(UP, d.divideScalar(len));
+  mesh.scale.y = len;
+  g.add(mesh);
+}
+function sphere(g, c, r, m, rings = 8, segs = 12) {
+  const k = `s${r}|${rings}|${segs}`;
+  if (!geoCache.has(k)) geoCache.set(k, new THREE.SphereGeometry(r, segs, rings));
+  const mesh = new THREE.Mesh(geoCache.get(k), m);
+  mesh.position.copy(vec(c));
+  g.add(mesh);
+}
+function box(g, lo, hi, m, top = null) {
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]),
+                              top ? [m, m, top, m, m, m] : m);
+  mesh.position.set((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2);
+  g.add(mesh);
+}
+function orientedBox(g, center, ax, ay, az, half, m) {
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(2 * half[0], 2 * half[1], 2 * half[2]), m);
+  mesh.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(ax, ay, az));
+  mesh.position.copy(center);
+  g.add(mesh);
+}
+// ohnutá rúrka: oblúk z p1 do p2, dotýka sa rovnej rúry v smere u1 a u2
+function torusBend(g, p1, p2, u1, u2, bendR, r, m) {
+  const n1 = u2.clone().sub(u1.clone().multiplyScalar(u1.dot(u2)));
+  const centre = p1.clone().addScaledVector(n1.normalize(), bendR);
+  const a = p1.clone().sub(centre).divideScalar(bendR);
+  const w = p2.clone().sub(centre).divideScalar(bendR);
+  const arc = Math.acos(Math.max(-1, Math.min(1, a.dot(w))));
+  const bv = w.clone().sub(a.clone().multiplyScalar(a.dot(w))).normalize();
+  const k = a.clone().cross(bv);
+  const steps = Math.max(3, Math.ceil(arc / (Math.PI / 18)));
+  const mesh = new THREE.Mesh(new THREE.TorusGeometry(bendR, r, 12, steps, arc), m);
+  mesh.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(a, bv, k));
+  mesh.position.copy(centre);
+  g.add(mesh);
+}
+const unit = d => vec(d).normalize();
+const perpendicular = axis => {
+  const up = Math.abs(axis.y) < 0.9 ? new V3(0, 1, 0) : new V3(1, 0, 0);
+  return up.sub(axis.clone().multiplyScalar(up.dot(axis))).normalize();
+};
+
+// rúrka od stredu (alebo od `start`) po okraj bunky, s prírubou
+function portArm(g, port, body, size = 'L', start = 0, ghost = false) {
+  const u = unit(port);
+  const end = vec(port).multiplyScalar(CELL / 2);
+  const [r, fr] = size === 'L' ? [PIPE_R, FLANGE_R] : [PIPE_R_S, FLANGE_R_S];
+  cylinder(g, u.clone().multiplyScalar(start), end, r, body);
+  cylinder(g, end.clone().addScaledVector(u, -0.035), end, fr, mat(C.FLANGE, 'metal', ghost));
+}
+
+// tvar dielca okolo (0,0,0); look: 'copper' | 'steel' | 'wet' | 'wet_steel' | farba ducha [r,g,b]
+function pieceLocal(kind, ports, tags, look, open = true) {
+  const ghost = Array.isArray(look);
+  const M = c => mat(c, 'metal', ghost);
+  const body = M(ghost ? look : { copper: C.COPPER, steel: C.STEEL, wet: C.COPPER_WET, wet_steel: C.STEEL_WET }[look]);
+  const sizes = tags.map(L.sizeOf);
+  const g = new THREE.Group();
+  if (kind === L.ELBOW || kind === L.BEND || kind === L.ELBOW_S) {
+    const u1 = unit(ports[0]), u2 = unit(ports[1]);
+    const theta = Math.PI - Math.acos(Math.max(-1, Math.min(1, u1.dot(u2))));
+    ports.forEach((p, i) => portArm(g, p, body, sizes[i], ELBOW_REACH, ghost));
+    const r = sizes[0] === 'L' ? PIPE_R : PIPE_R_S;
+    torusBend(g, u1.clone().multiplyScalar(ELBOW_REACH), u2.clone().multiplyScalar(ELBOW_REACH), u1, u2,
+              ELBOW_REACH / Math.tan(theta / 2), r, body);
+  } else if ([L.STRAIGHT, L.TEE, L.CROSS, L.VALVE, L.STRAIGHT_S].includes(kind)) {
+    ports.forEach((p, i) => portArm(g, p, body, sizes[i], 0, ghost));
+    if (kind === L.TEE || kind === L.CROSS) sphere(g, [0, 0, 0], JOINT_R, body);
+    if (kind === L.VALVE) {
+      sphere(g, [0, 0, 0], JOINT_R * 1.15, body);
+      const axis = unit(ports[0]);
+      const stem = perpendicular(axis);
+      const top = stem.clone().multiplyScalar(0.13);
+      cylinder(g, [0, 0, 0], top, 0.014, M(C.STEEL));
+      const lever = open ? axis : axis.clone().cross(stem);
+      orientedBox(g, top.clone().addScaledVector(lever, 0.06), lever, stem, lever.clone().cross(stem),
+                  [0.09, 0.012, 0.02], M(ghost ? look : open ? C.VALVE_OPEN : C.VALVE_CLOSED));
+    }
+  } else if (kind === L.REDUCER) {
+    const thick = ports[tags.indexOf('L')], thin = ports[tags.indexOf('S')];
+    portArm(g, thick, body, 'L', 0.04, ghost);
+    portArm(g, thin, body, 'S', 0.04, ghost);
+    cylinder(g, unit(thick).multiplyScalar(0.04), unit(thin).multiplyScalar(0.04), PIPE_R * 1.1, body, { r1: PIPE_R_S * 1.1 });
+  } else if (kind === L.CHECK) {
+    const inlet = ports[tags.indexOf('in')], outlet = ports[tags.indexOf('out')];
+    portArm(g, inlet, body, 'L', 0, ghost);
+    portArm(g, outlet, body, 'L', 0, ghost);
+    const axis = unit(outlet);
+    cylinder(g, axis.clone().multiplyScalar(-0.07), axis.clone().multiplyScalar(0.07), 0.078, ghost ? body : M(C.BRASS));
+    // šípka navrchu: kadiaľ smie voda tiecť
+    const up = perpendicular(axis);
+    const side = axis.clone().cross(up);
+    const base = up.clone().multiplyScalar(0.082);
+    const tip = base.clone().addScaledVector(axis, 0.085), back = base.clone().addScaledVector(axis, -0.065);
+    const pts = [tip, base.clone().addScaledVector(side, 0.055), base.clone().addScaledVector(side, -0.055),
+                 base.clone().addScaledVector(side, 0.022), base.clone().addScaledVector(side, -0.022),
+                 back.clone().addScaledVector(side, -0.022), back.clone().addScaledVector(side, 0.022)];
+    const idx = [0, 1, 2, 3, 4, 5, 3, 5, 6];
+    const geo = new THREE.BufferGeometry().setFromPoints(idx.map(i => pts[i]));
+    geo.computeVertexNormals();
+    g.add(new THREE.Mesh(geo, ghost ? body : mat(C.ARROW, 'metal', false, true)));
+  } else if (kind === L.CAP) {
+    const u = unit(ports[0]);
+    portArm(g, ports[0], body, 'L', 0.02, ghost);
+    const capM = ghost ? body : M(C.CAP);
+    cylinder(g, [0, 0, 0], u.clone().multiplyScalar(0.04), PIPE_R * 1.25, capM);
+    sphere(g, [0, 0, 0], PIPE_R * 1.25, capM);
+  } else if (kind === L.PUMP) {
+    box(g, [-0.17, -CELL / 2, -0.17], [0.17, 0.08, 0.17], M(C.PUMP_BODY));
+    cylinder(g, [0, 0.08, 0], [0, 0.17, 0], 0.11, M(C.PUMP_MOTOR));
+    cylinder(g, [-0.12, 0.17, 0], [0.12, 0.17, 0], 0.02, M(C.PUMP_MOTOR));
+    portArm(g, ports[0], M(C.STEEL), sizes[0], 0, ghost);
+  } else if (kind === L.CPUMP) {
+    // odstredivé čerpadlo: nasávanie (modrá príruba) rovno do špirály, motor za ňou, výtlak (zelená) z jej okraja
+    const s = unit(ports[0]), d = unit(ports[1]);
+    box(g, [-0.15, -CELL / 2, -0.15], [0.15, -0.11, 0.15], M(C.PUMP_MOTOR));
+    cylinder(g, s.clone().multiplyScalar(-0.06), s.clone().multiplyScalar(0.03), 0.12, M(C.PUMP_BODY), { sides: 20 });
+    cylinder(g, s.clone().multiplyScalar(-0.06), s.clone().multiplyScalar(-0.19), 0.085, M(C.PUMP_MOTOR), { sides: 16 });
+    cylinder(g, s.clone().multiplyScalar(-0.19), s.clone().multiplyScalar(-0.2), 0.06, M(C.PUMP_BODY), { sides: 16 });
+    portArm(g, ports[0], M(C.STEEL), 'L', 0.03, ghost);
+    portArm(g, ports[1], M(C.STEEL), 'L', 0, ghost);
+    for (const [u, p, c] of [[s, ports[0], C.NOZZLE_IN], [d, ports[1], C.NOZZLE_OUT]]) {
+      const end = vec(p).multiplyScalar(CELL / 2);
+      cylinder(g, end.clone().addScaledVector(u, -0.04), end, FLANGE_R * 1.08, M(c));
+    }
+  } else if (kind === L.TANK || kind === L.SOURCE) {
+    const rim = M(kind === L.SOURCE ? C.SOURCE_RIM : C.TANK_RIM);
+    const h = L.TANK_HEIGHT_CELLS * CELL - 0.03;
+    cylinder(g, [0, -CELL / 2, 0], [0, -CELL / 2 + h, 0], 0.175, mat(C.TANK_BODY, 'metal', ghost, true), { sides: 20, caps: false });
+    cylinder(g, [0, -CELL / 2, 0], [0, -CELL / 2 + 0.01, 0], 0.175, rim, { sides: 20 });
+    for (const y of [0.25, h - 0.02]) {
+      cylinder(g, [0, -CELL / 2 + y, 0], [0, -CELL / 2 + y + 0.03, 0], 0.185, rim, { sides: 20, caps: false });
+    }
+    portArm(g, ports[0], M(C.STEEL), sizes[0], 0, ghost);
+  }
+  return g;
+}
+
+const pieceCache = new Map();
+function pieceMesh(kind, ports, tags, look, open) {
+  const k = `${kind}|${ports.map(key).join(';')}|${tags.join(',')}|${look}|${open}`;
+  if (!pieceCache.has(k)) pieceCache.set(k, pieceLocal(kind, ports, tags, look, open));
+  return pieceCache.get(k).clone();
+}
+
+// ------------------------------------------------------------ plocha v izbe
+// Súradnice plochy: stred mriežky v (0, 0, 0), podlaha plochy y = 0, +z smeruje k hráčovi.
+const boardRoot = new THREE.Group();
+boardRoot.visible = false;
+scene.add(boardRoot);
+const layout = {
+  size: [1, 1, 1], origin: new V3(),
+  set(size) { this.size = size; this.origin.set(-size[0] * CELL / 2, 0, -size[2] * CELL / 2); },
+  center(cell) { return new V3(cell[0] + 0.5, cell[1] + 0.5, cell[2] + 0.5).multiplyScalar(CELL).add(this.origin); },
+  cellAt(p) { return [0, 1, 2].map(i => Math.floor((p.getComponent(i) - this.origin.getComponent(i)) / CELL)); },
+  portEnd(cell, port) { return this.center(cell).addScaledVector(vec(port), CELL / 2); },
+};
+
+let roomGroup = null, piecesGroup = null;
+const waterMeshes = [];                 // [{mesh, fill: () => 0..1}]
+
+function equipmentShape(eq) {
+  const [ox, oy, oz] = eq.origin, [w, h, d] = eq.size;
+  const lo = new V3(ox, oy, oz).multiplyScalar(CELL).add(layout.origin);
+  const cx = lo.x + w * CELL / 2, cz = lo.z + d * CELL / 2;
+  const radius = Math.min(w, d) * CELL / 2 - (eq.kind === 'nadoba' ? 0.03 : 0.06);
+  const bottom = lo.y + (eq.kind === 'nadoba' && oy === 0 ? 0.12 : 0.02);
+  return [cx, cz, bottom, lo.y + h * CELL - 0.07, radius];
+}
+
+const NOZZLE_COLOURS = { in: C.NOZZLE_IN, out: C.NOZZLE_OUT, drain: C.NOZZLE_DRAIN };
+function equipment(g, eq) {
+  const [cx, cz, bottom, top, r] = equipmentShape(eq);
+  const M = c => mat(c);
+  if (eq.kind === 'nadoba' && bottom > 0.05) {
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
+      const p = [cx + sx * r * 0.6, 0, cz + sz * r * 0.6];
+      cylinder(g, p, [p[0], bottom, p[2]], 0.025, M(C.VESSEL_BAND), { sides: 6 });
+    }
+  }
+  cylinder(g, [cx, bottom, cz], [cx, top, cz], r, M(C.VESSEL), { sides: 24 });
+  cylinder(g, [cx, top, cz], [cx, top + 0.06, cz], r, M(C.VESSEL), { sides: 24, r1: r * 0.45 });
+  const step = eq.kind === 'kolona' ? CELL : (top - bottom) / 3;
+  for (let y = bottom + step; y < top - 0.02; y += step) {
+    cylinder(g, [cx, y - 0.012, cz], [cx, y + 0.012, cz], r + 0.012, M(C.VESSEL_BAND), { sides: 24, caps: false });
+  }
+  for (const n of eq.nozzles) {
+    const c = layout.center(n.cell);
+    const u = unit(n.port);
+    const end = c.clone().addScaledVector(vec(n.port), CELL / 2);
+    const [pr, fr] = n.size === 'L' ? [PIPE_R, FLANGE_R] : [PIPE_R_S, FLANGE_R_S];
+    cylinder(g, c, end, pr, M(C.VESSEL));
+    cylinder(g, end.clone().addScaledVector(u, -0.04), end, fr * 1.08, M(NOZZLE_COLOURS[n.role]));
+  }
+  // priezor (vodoznak) na strane k hráčovi (+z)
+  const gx = cx, gz = cz + r + 0.045;
+  cylinder(g, [gx, bottom + 0.03, gz], [gx, top - 0.03, gz], 0.02, M(C.GAUGE_GLASS), { sides: 8 });
+  for (const gy of [bottom + 0.03, top - 0.03]) cylinder(g, [gx, gy, cz + r - 0.01], [gx, gy, gz], 0.008, M(C.VESSEL_BAND), { sides: 6 });
+}
+
+// voda v nádrži / zariadení: valec so spodkom v y = 0, výšku nastavíme každý snímok
+const waterGeo = new THREE.CylinderGeometry(1, 1, 1, 20).translate(0, 0.5, 0);
+function waterColumn(x, bottom, z, r, maxH, fill) {
+  const mesh = new THREE.Mesh(waterGeo, mat(C.WATER, 'water'));
+  mesh.position.set(x, bottom, z);
+  mesh.scale.set(r, 0.001, r);
+  roomGroup.add(mesh);
+  waterMeshes.push({ mesh, maxH, fill });
+}
+
+function buildRoom() {
+  if (roomGroup) boardRoot.remove(roomGroup);
+  waterMeshes.length = 0;
+  roomGroup = new THREE.Group();
+  const b = game.board;
+  const [sx, , sz] = layout.size;
+  // podklad plochy: šachovnica
+  const tile = new THREE.PlaneGeometry(CELL, CELL).rotateX(-Math.PI / 2);
+  const tileMat = [C.FLOOR_A, C.FLOOR_B].map(c => new THREE.MeshStandardMaterial({
+    color: colorOf(c), roughness: 0.9, transparent: true, opacity: 0.8 }));
+  for (let x = 0; x < sx; x++) for (let z = 0; z < sz; z++) {
+    const m = new THREE.Mesh(tile, tileMat[(x + z) % 2]);
+    m.position.copy(layout.center([x, 0, z])).setY(0.003);
+    roomGroup.add(m);
+  }
+  // prekážky (veže nádrží a zariadenia sa kreslia samy)
+  const tankTops = new Set();
+  for (const c of b.tanks.concat(b.sources)) for (let h = 1; h < L.TANK_HEIGHT_CELLS; h++) tankTops.add(key([c[0], c[1] + h, c[2]]));
+  const obstacle = mat(C.OBSTACLE, 'room'), obstacleTop = mat(C.OBSTACLE_TOP, 'room');
+  for (const k of b.blocked) {
+    if (tankTops.has(k) || b.equipAt.has(k)) continue;
+    const c = layout.center(b.cellOf.get(k));
+    const h = CELL / 2 - 0.005;
+    box(roomGroup, [c.x - h, c.y - h, c.z - h], [c.x + h, c.y + h, c.z + h], obstacle, obstacleTop);
+  }
+  for (const eq of b.equipment) equipment(roomGroup, eq);
+  // voda v nádržiach, zásobníkoch a priezoroch zariadení
+  for (const cell of b.tanks) {
+    const c = layout.center(cell);
+    waterColumn(c.x, c.y - CELL / 2 + 0.012, c.z, 0.165, L.TANK_HEIGHT_CELLS * CELL - 0.06, () => game.tankFill(cell));
+  }
+  for (const cell of b.sources) {
+    const c = layout.center(cell);
+    waterColumn(c.x, c.y - CELL / 2 + 0.012, c.z, 0.165, L.TANK_HEIGHT_CELLS * CELL - 0.06, () => game.sourceFill());
+  }
+  b.equipment.forEach((eq, i) => {
+    const [cx, cz, bottom, top, r] = equipmentShape(eq);
+    waterColumn(cx, bottom + 0.035, cz + r + 0.049, 0.017, top - bottom - 0.07, () => game.equipFill(i));
+  });
+  boardRoot.add(roomGroup);
+}
+
+function buildPieces() {
+  if (piecesGroup) boardRoot.remove(piecesGroup);
+  piecesGroup = new THREE.Group();
+  const wet = game.wetCells();
+  const special = [L.PUMP, L.TANK, L.CPUMP, L.SOURCE];
+  for (const [k, piece] of game.board.pieces) {
+    const isWet = wet.has(k);
+    let look;
+    if (special.includes(piece.kind)) look = 'steel';
+    else if (piece.fixed) look = isWet ? 'wet_steel' : 'steel';
+    else look = isWet ? 'wet' : 'copper';
+    const m = pieceMesh(piece.kind, piece.ports, piece.tags, look, piece.open);
+    m.position.copy(layout.center(game.board.cellOf.get(k)));
+    piecesGroup.add(m);
+  }
+  boardRoot.add(piecesGroup);
+}
+
+function updateWater() {
+  for (const w of waterMeshes) {
+    const f = w.fill();
+    w.mesh.visible = f > 0;
+    w.mesh.scale.y = Math.max(0.001, f * w.maxH);
+  }
+}
+
+// ------------------------------------------------------------ kvapky z únikov
+const DROPS = 1500;
+const drops = { pos: new Float32Array(DROPS * 3), vel: new Float32Array(DROPS * 3), n: 0, carry: 0 };
+const dropGeo = new THREE.BufferGeometry();
+dropGeo.setAttribute('position', new THREE.BufferAttribute(drops.pos, 3));
+const dropPoints = new THREE.Points(dropGeo, new THREE.PointsMaterial({ color: colorOf(C.WATER), size: 0.02 }));
+dropPoints.frustumCulled = false;
+boardRoot.add(dropPoints);
+const gauss = () => Math.sqrt(-2 * Math.log(Math.random() + 1e-9)) * Math.cos(2 * Math.PI * Math.random());
+
+function emitDrops(origin, dir, dt) {
+  drops.carry += 120 * dt;
+  let n = Math.floor(drops.carry);
+  drops.carry -= n;
+  const d = vec(dir).normalize();
+  while (n-- > 0) {
+    if (drops.n >= DROPS) {                      // plné: zahoď najstaršiu
+      drops.pos.copyWithin(0, 3);
+      drops.vel.copyWithin(0, 3);
+      drops.n--;
+    }
+    const i = drops.n++ * 3;
+    drops.pos[i] = origin.x; drops.pos[i + 1] = origin.y; drops.pos[i + 2] = origin.z;
+    drops.vel[i] = d.x * 1.6 + gauss() * 0.35;
+    drops.vel[i + 1] = d.y * 1.6 + gauss() * 0.35;
+    drops.vel[i + 2] = d.z * 1.6 + gauss() * 0.35;
+  }
+}
+function stepDrops(dt) {
+  let w = 0;
+  for (let r = 0; r < drops.n; r++) {
+    const i = r * 3;
+    drops.vel[i + 1] -= 9.81 * dt;
+    const y = drops.pos[i + 1] + drops.vel[i + 1] * dt;
+    if (y <= 0) continue;                        // dopadla na podlahu plochy
+    const o = w * 3;
+    drops.pos[o] = drops.pos[i] + drops.vel[i] * dt;
+    drops.pos[o + 1] = y;
+    drops.pos[o + 2] = drops.pos[i + 2] + drops.vel[i + 2] * dt;
+    drops.vel[o] = drops.vel[i]; drops.vel[o + 1] = drops.vel[i + 1]; drops.vel[o + 2] = drops.vel[i + 2];
+    w++;
+  }
+  drops.n = w;
+  dropGeo.setDrawRange(0, drops.n);
+  dropGeo.attributes.position.needsUpdate = true;
+}
+const clearDrops = () => { drops.n = 0; dropGeo.setDrawRange(0, 0); };
+
+// ------------------------------------------------------------ izba zo Space Setupu (stoly)
+const room = { planes: new Map(), meshes: new Map() };
+const norm = label => (label || 'other').toLowerCase().replace(/_/g, ' ');
+function sync(found, store, build, spaceOf, frame, ref) {
+  if (!found) return;
+  for (const thing of [...store.keys()]) if (!found.has(thing)) store.delete(thing);
+  for (const thing of found) {
+    let item = store.get(thing);
+    if (!item || item.time !== thing.lastChangedTime) { item = build(thing); store.set(thing, item); }
+    const pose = frame.getPose(spaceOf(thing), ref);
+    if (pose) item.matrix.fromArray(pose.transform.matrix);
+  }
+}
+const buildPlane = plane => ({ label: norm(plane.semanticLabel), horizontal: plane.orientation === 'horizontal',
+                               time: plane.lastChangedTime, matrix: new THREE.Matrix4(),
+                               localPoly: plane.polygon.map(p => new V3(p.x, 0, p.z)) });
+function buildMesh(mesh) {
+  const v = mesh.vertices;
+  const min = new V3(Infinity, Infinity, Infinity), max = min.clone().negate();
+  for (let i = 0; i < v.length; i += 3) {
+    min.min(new V3(v[i], v[i + 1], v[i + 2]));
+    max.max(new V3(v[i], v[i + 1], v[i + 2]));
+  }
+  return { label: norm(mesh.semanticLabel), time: mesh.lastChangedTime, matrix: new THREE.Matrix4(), min, max };
+}
+function updateRoom(frame) {
+  const ref = renderer.xr.getReferenceSpace();
+  sync(frame.detectedPlanes, room.planes, buildPlane, p => p.planeSpace, frame, ref);
+  sync(frame.detectedMeshes, room.meshes, buildMesh, m => m.meshSpace, frame, ref);
+}
+
+// stoly: vodorovné plochy s menom table/desk, alebo iné vodorovné plochy 0,4–1,2 m nad zemou
+function findTables() {
+  const out = [];
+  for (const it of room.planes.values()) {
+    if (!it.horizontal || /floor|ceiling/.test(it.label)) continue;
+    const pts = it.localPoly.map(p => p.clone().applyMatrix4(it.matrix));
+    if (!pts.length) continue;
+    const c = pts.reduce((a, p) => a.add(p), new V3()).divideScalar(pts.length);
+    if (!/table|desk/.test(it.label) && (c.y < 0.4 || c.y > 1.2)) continue;
+    out.push({ c, top: c.y });
+  }
+  for (const it of room.meshes.values()) {
+    if (!/table|desk/.test(it.label)) continue;
+    const corners = [];
+    for (const x of [it.min.x, it.max.x]) for (const y of [it.min.y, it.max.y]) for (const z of [it.min.z, it.max.z]) {
+      corners.push(new V3(x, y, z).applyMatrix4(it.matrix));
+    }
+    const top = Math.max(...corners.map(p => p.y));
+    const c = corners.reduce((a, p) => a.add(p), new V3()).divideScalar(8);
+    out.push({ c: c.setY(top), top });
+  }
+  return out;
+}
+
+// ------------------------------------------------------------ umiestnenie plochy
+let mode = localStorage.getItem(MODE_KEY) === 'izba' ? 'izba' : 'stol';
+let placedOn = '';                       // 'stôl' | 'vo vzduchu' | 'podlaha'
+
+function headForward() {
+  const fwd = new V3(0, 0, -1).applyQuaternion(camera.quaternion).setY(0);
+  if (fwd.lengthSq() < 1e-6) fwd.set(0, 0, -1);
+  return fwd.normalize();
+}
+
+function placeBoard() {
+  const s = mode === 'stol' ? TABLE_CELL / CELL : 1;
+  boardRoot.scale.setScalar(s);
+  const head = camera.position.clone();
+  const fwd = headForward();
+  const depth = layout.size[2] * CELL * s;
+  let pos;
+  if (mode === 'izba') {
+    pos = head.clone().addScaledVector(fwd, GRID_GAP + depth / 2).setY(0);
+    placedOn = 'podlaha';
+  } else {
+    const tables = findTables().filter(t => t.c.distanceTo(head) < 3.5)
+      .sort((a, b) => a.c.distanceTo(head) - b.c.distanceTo(head));
+    if (tables.length) {
+      pos = tables[0].c.clone().setY(tables[0].top + 0.003);
+      placedOn = 'stôl';
+    } else {
+      pos = head.clone().addScaledVector(fwd, 0.35 + depth / 2);
+      pos.y = Math.max(0.6, head.y - 0.65);
+      placedOn = 'vo vzduchu';
+    }
+  }
+  boardRoot.position.copy(pos);
+  boardRoot.rotation.set(0, Math.atan2(head.x - pos.x, head.z - pos.z), 0);   // +z plochy k tebe
+  boardRoot.visible = true;
+  dropPoints.material.size = 0.02 * s;
+}
+
+// ------------------------------------------------------------ hra a úrovne
+let unlocked = Math.min(Number(localStorage.getItem(UNLOCK_KEY)) || 0, LEVELS.length - 1);
+let game = new L.Game(Math.min(unlocked, LEVELS.length - 1));
+let wonTimer = 0;
+let started = false;                    // plocha už bola umiestnená v tejto relácii
+
+function loadLevel(i) {
+  game = new L.Game(i);
+  layout.set(game.board.size);
+  buildRoom();
+  game.changed = true;
+  clearDrops();
+  waterStop();
+  wonTimer = 0;                          // plocha ostáva, kde je (premiestniť sa dá v menu)
+}
+layout.set(game.board.size);
+buildRoom();
+
+// ------------------------------------------------------------ panely (canvas -> textúra)
+function makePanel(width, height, pxWidth, draw, onTop = true) {
+  const canvas = document.createElement('canvas');
+  canvas.width = pxWidth;
+  canvas.height = Math.round(pxWidth * height / width);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(width, height),
+                              new THREE.MeshBasicMaterial({ map: texture, transparent: true, depthTest: !onTop }));
+  mesh.renderOrder = onTop ? 10 : 0;
+  const panel = { mesh, canvas, key: null,
+    refresh(k) {
+      if (k === panel.key) return;
+      panel.key = k;
+      draw(canvas.getContext('2d'), canvas.width, canvas.height);
+      texture.needsUpdate = true;
+    } };
+  return panel;
+}
+const rgb = (r, g, b, a = 1) => `rgba(${r},${g},${b},${a})`;
+function wrap(g, text, width) {
+  const words = text.split(/\s+/), lines = [];
+  let line = '';
+  for (const w of words) {
+    const trial = (line + ' ' + w).trim();
+    if (g.measureText(trial).width <= width) line = trial;
+    else { if (line) lines.push(line); line = w; }
+  }
+  if (line) lines.push(line);
+  return lines;
+}
+
+// ľavá ruka: úroveň, správa, dielce, ovládanie (hud.paint_hand)
+const CONTROLS = [['Spúšť', 'vložiť / ventil'], ['Grip', 'vziať späť'], ['Pravá páčka', 'otáčať diel'],
+                  ['A / B', 'ďalší / predošlý diel'], ['X', 'pustiť / zastaviť vodu'], ['Y', 'menu'],
+                  ['Ľavá páčka ←→', 'otočiť plochu']];
+const hand = makePanel(0.2, 0.2375, 640, (g, w, h) => {
+  g.clearRect(0, 0, w, h);
+  g.fillStyle = rgb(16, 20, 28, 0.88);
+  g.fillRect(0, 0, w, h);
+  g.strokeStyle = rgb(90, 150, 220);
+  g.lineWidth = 3;
+  g.strokeRect(1.5, 1.5, w - 3, h - 3);
+  let y = 40;
+  g.fillStyle = rgb(235, 235, 245);
+  g.font = 'bold 30px sans-serif';
+  g.fillText(`Úroveň ${game.levelIndex + 1}: ${game.level.name}`, 16, y);
+  y += 38;
+  g.font = '25px sans-serif';
+  g.fillStyle = rgb(255, 225, 140);
+  for (const line of wrap(g, game.message, w - 32).slice(0, 3)) { g.fillText(line, 16, y); y += 30; }
+  y += 4;
+  g.fillStyle = rgb(70, 85, 110);
+  g.fillRect(16, y, w - 32, 2);
+  y += 34;
+  for (const [kind, count] of game.partsLeft()) {
+    const sel = kind === game.kind;
+    if (sel) { g.fillStyle = rgb(40, 90, 150); g.fillRect(10, y - 27, w - 20, 36); }
+    g.fillStyle = count ? rgb(255, 255, 255) : rgb(130, 135, 145);
+    g.textAlign = 'left';
+    g.fillText((sel ? '► ' : '   ') + NAMES[kind], 16, y);
+    g.textAlign = 'right';
+    g.fillText(`${count} ks`, w - 16, y);
+    g.textAlign = 'left';
+    y += 36;
+  }
+  g.fillStyle = rgb(70, 85, 110);
+  g.fillRect(16, y - 20, w - 32, 2);
+  y += 12;
+  g.font = '21px sans-serif';
+  for (const [btn, action] of CONTROLS) {
+    if (y > h - 8) break;
+    g.fillStyle = rgb(120, 200, 255);
+    g.fillText(btn, 16, y);
+    g.fillStyle = rgb(205, 210, 220);
+    g.fillText(action, 230, y);
+    y += 27;
+  }
+});
+hand.mesh.position.set(0, 0.09, 0.05);               // nad ľavou rukou, naklonený k tebe
+hand.mesh.rotation.x = -Math.PI / 4;
+
+// ------------------------------------------------------------ menu (hud.py)
+class Menu {
+  constructor(kind, title, items, subtitle = '') {
+    this.kind = kind; this.title = title; this.subtitle = subtitle;
+    this.items = items.map(i => [i[0], i[1], i.length > 2 ? i[2] : true]);
+    this.selected = Math.max(0, this.items.findIndex(i => i[2]));
+    this.rects = [];
+  }
+  move(step) {
+    for (let i = 0; i < this.items.length; i++) {
+      this.selected = ((this.selected + step) % this.items.length + this.items.length) % this.items.length;
+      if (this.items[this.selected][2]) return;
+    }
+  }
+  get action() { return this.items[this.selected][1]; }
+  get enabled() { return this.items[this.selected][2]; }
+  itemAt(x, y) { return this.rects.findIndex(r => x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h); }
+  key() { return JSON.stringify([this.kind, this.title, this.subtitle, this.items, this.selected, mode]); }
+}
+const sizeItem = () => [`Veľkosť: ${mode === 'stol' ? 'stôl' : 'izba'}`, ['size']];
+const startMenu = () => {
+  const level = Math.min(unlocked, LEVELS.length - 1);
+  return new Menu('start', 'PLUMBER', [[`Hrať – úroveň ${level + 1}`, ['play', level]], ['Vybrať úroveň', ['levels']],
+                                       sizeItem(), ['Premiestniť plochu sem', ['move']], ['Koniec', ['quit']]],
+                  'Spoj čerpadlo s nádržami a pusti vodu.');
+};
+const pauseMenu = level => new Menu('pause', 'PAUZA', [['Pokračovať', ['resume']], ['Reštart úrovne', ['play', level]],
+                                                       ['Vybrať úroveň', ['levels']], sizeItem(),
+                                                       ['Premiestniť plochu sem', ['move']], ['Koniec', ['quit']]],
+                                    `Úroveň ${level + 1}: ${LEVELS[level].name}`);
+function wonMenu(level) {
+  const last = level + 1 >= LEVELS.length;
+  const items = (last ? [] : [['Ďalšia úroveň', ['play', level + 1]]])
+    .concat([['Opakovať', ['play', level]], ['Vybrať úroveň', ['levels']], ['Koniec', ['quit']]]);
+  return new Menu('won', last ? 'VŠETKO HOTOVÉ!' : 'HOTOVO!', items,
+                  last ? 'Prešiel si všetky úrovne, si majster inštalatér.' : `Úroveň ${level + 1} zvládnutá.`);
+}
+const levelsMenu = back => new Menu('levels', 'ÚROVNE',
+  LEVELS.map((lv, i) => [`${i + 1}. ${lv.name}`, ['play', i], i <= unlocked]).concat([['Späť', ['back', back]]]));
+
+const MENU_HINT = 'mier pravou rukou + spúšť  ·  pravá páčka ↑↓ + A';
+const menuState = { menu: null, back: null };
+const menuPanel = makePanel(0.8, 0.6, 960, (g, w, h) => {
+  const menu = menuState.menu;
+  g.clearRect(0, 0, w, h);
+  g.fillStyle = rgb(16, 20, 28, 0.93);
+  g.fillRect(0, 0, w, h);
+  g.strokeStyle = rgb(90, 150, 220);
+  g.lineWidth = 4;
+  g.strokeRect(2, 2, w - 4, h - 4);
+  g.textAlign = 'center';
+  let y = 94;
+  g.fillStyle = { won: rgb(120, 240, 140), start: rgb(110, 180, 255) }[menu.kind] || rgb(235, 235, 245);
+  g.font = 'bold 60px sans-serif';
+  g.fillText(menu.title, w / 2, y);
+  y += 10;
+  if (menu.subtitle) {
+    g.font = '22px sans-serif';
+    g.fillStyle = rgb(200, 205, 220);
+    g.fillText(menu.subtitle, w / 2, y + 26);
+    y += 30;
+  }
+  y += 22;
+  // veľa položiek (zoznam úrovní) -> viac stĺpcov, aby text ostal čitateľný
+  const n = menu.items.length;
+  const space = h - y - 60;
+  let cols = 1;
+  while (cols < 4 && Math.floor(space / Math.ceil(n / cols)) - 10 < 44) cols++;
+  const rows = Math.ceil(n / cols);
+  const bh = Math.min(56, Math.floor(space / rows) - 10);
+  const gap = 16;
+  const bw = cols === 1 ? 520 : Math.floor((w - 40 - gap * (cols - 1)) / cols);
+  const left = (w - (bw * cols + gap * (cols - 1))) / 2;
+  let size = Math.min(32, bh - 18);
+  const widest = () => { g.font = `bold ${size}px sans-serif`; return Math.max(...menu.items.map(it => g.measureText(it[0]).width)); };
+  while (size > 14 && widest() > bw - 20) size -= 2;
+  menu.rects = [];
+  menu.items.forEach(([label, , enabled], i) => {
+    const col = Math.floor(i / rows), row = i % rows;
+    const r = { x: left + col * (bw + gap), y: y + row * (bh + 10), w: bw, h: bh };
+    const sel = i === menu.selected;
+    g.fillStyle = sel ? rgb(40, 90, 150) : rgb(30, 36, 48);
+    g.beginPath(); g.roundRect(r.x, r.y, r.w, r.h, 10); g.fill();
+    g.strokeStyle = sel ? rgb(160, 210, 255) : rgb(70, 85, 110);
+    g.lineWidth = 3;
+    g.stroke();
+    g.fillStyle = sel ? rgb(255, 255, 255) : enabled ? rgb(205, 210, 220) : rgb(110, 115, 125);
+    g.font = `${sel ? 'bold ' : ''}${size}px sans-serif`;
+    g.fillText(label, r.x + r.w / 2, r.y + r.h / 2 + size * 0.35);
+    menu.rects.push(r);
+  });
+  g.font = '20px sans-serif';
+  g.fillStyle = rgb(150, 160, 180);
+  g.fillText(MENU_HINT, w / 2, h - 18);
+  g.textAlign = 'left';
+});
+menuPanel.mesh.visible = false;
+scene.add(menuPanel.mesh);
+
+function openMenu(menu) {
+  if (menuState.menu && menu.kind === 'levels') menuState.back = menuState.menu;
+  const wasOpen = !!menuState.menu;
+  menuState.menu = menu;
+  if (!wasOpen) {                         // pred teba, kúsok nižšie
+    const head = camera.position, fwd = headForward();
+    menuPanel.mesh.position.copy(head).addScaledVector(fwd, 1.2);
+    menuPanel.mesh.position.y -= 0.15;
+    menuPanel.mesh.lookAt(head.x, menuPanel.mesh.position.y, head.z);
+  }
+  menuPanel.mesh.visible = true;
+}
+function closeMenu() { menuState.menu = null; menuPanel.mesh.visible = false; }
+function toggleMenu() {
+  if (!menuState.menu) openMenu(pauseMenu(game.levelIndex));
+  else if (menuState.menu.kind === 'pause') closeMenu();
+}
+
+function menuAction() {
+  const m = menuState.menu;
+  if (!m.enabled) { buzz('fail'); return; }
+  const [action, arg] = m.action;
+  if (action === 'resume') closeMenu();
+  else if (action === 'play') { loadLevel(arg); closeMenu(); }
+  else if (action === 'levels') openMenu(levelsMenu(m.kind));
+  else if (action === 'back') {
+    const back = menuState.back;
+    menuState.back = null;
+    menuState.menu = back || startMenu();
+  } else if (action === 'size') {
+    mode = mode === 'stol' ? 'izba' : 'stol';
+    localStorage.setItem(MODE_KEY, mode);
+    placeBoard();
+    m.items = m.items.map(it => (it[1][0] === 'size' ? sizeItem().concat([true]) : it));
+  } else if (action === 'move') { placeBoard(); closeMenu(); }
+  else if (action === 'quit') { closeMenu(); renderer.xr.getSession().end(); }
+}
+
+// ------------------------------------------------------------ ovládače
+const hands = [];
+const raycaster = new THREE.Raycaster();
+for (const i of [0, 1]) {
+  const controller = renderer.xr.getController(i);
+  const grip = renderer.xr.getControllerGrip(i);
+  const h = { controller, grip, gamepad: null, side: '' };
+  hands.push(h);
+  controller.addEventListener('connected', e => {
+    h.gamepad = e.data.gamepad;
+    h.side = e.data.handedness;
+    if (h.side === 'left') grip.add(hand.mesh);
+  });
+  controller.addEventListener('disconnected', () => { h.gamepad = null; });
+  scene.add(controller, grip);
+}
+const handOf = side => hands.find(h => h.side === side && h.gamepad);
+
+// hrany (spúšť, páčky) a tlačidlá: reaguje sa len na stlačenie, nie na držanie
+const prev = {};
+function crossed(name, v, threshold = 0.7) {
+  const before = prev[name] || 0;
+  prev[name] = v;
+  if (Math.abs(before) < threshold && threshold <= Math.abs(v)) return v > 0 ? 1 : -1;
+  return 0;
+}
+function pressed(name, b) {
+  const now = !!(b && b.pressed);
+  const was = prev[name];
+  prev[name] = now;
+  return now && !was;
+}
+
+function aimOf(h) {
+  const o = new V3().setFromMatrixPosition(h.controller.matrixWorld);
+  const d = new V3(0, 0, -1).transformDirection(h.controller.matrixWorld);
+  return { o, d };
+}
+const heldPoint = h => { const { o, d } = aimOf(h); return o.addScaledVector(d, HAND_REACH[mode]); };
+
+// duch dielca v ruke, obrys bunky, guľka na ruke, lúč pre menu
+let ghost = null;
+const outline = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(CELL, CELL, CELL)),
+                                       new THREE.LineBasicMaterial({ color: 0xffffff }));
+outline.visible = false;
+boardRoot.add(outline);
+const handDot = new THREE.Mesh(new THREE.SphereGeometry(0.012, 12, 8),
+                               new THREE.MeshStandardMaterial({ color: 0xd9d9e6 }));
+scene.add(handDot);
+const laser = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new V3(), new V3(0, 0, 1)]),   // lookAt mieri +z
+                             new THREE.LineBasicMaterial({ color: 0xccd9ff }));
+laser.visible = false;
+scene.add(laser);
+
+function setGhost(look, local) {
+  if (ghost) { boardRoot.remove(ghost); ghost = null; }
+  if (!look || !game.ports) return;
+  ghost = pieceMesh(game.kind, game.ports, game.tags, look, true);
+  ghost.position.copy(local);
+  boardRoot.add(ghost);
+}
+
+function handleInput() {
+  const right = handOf('right'), left = handOf('left');
+  if (left && pressed('y', left.gamepad.buttons[5])) toggleMenu();
+  if (menuState.menu) { menuInput(right); return; }
+  if (!right) return;
+  const gp = right.gamepad;
+  const g = game;
+  const local = boardRoot.worldToLocal(heldPoint(right));
+  const cell = layout.cellAt(local);
+  const use = crossed('use', gp.buttons[0].value), take = crossed('take', gp.buttons[1].value);
+  if (g.state !== L.WON) {
+    if (use > 0) g.use(cell);
+    if (take > 0) g.take(cell);
+  }
+  const rx = crossed('rot_x', gp.axes[2] || 0), ry = crossed('rot_y', -(gp.axes[3] || 0));
+  if (rx) g.rotate(-rx, 0);
+  if (ry) g.rotate(0, ry);
+  if (pressed('a', gp.buttons[4])) g.cycleKind(1);
+  if (pressed('b', gp.buttons[5])) g.cycleKind(-1);
+  if (left) {
+    if (pressed('x', left.gamepad.buttons[4])) {
+      g.toggleWater();
+      if (g.state === L.BUILD) clearDrops();
+    }
+    const turn = crossed('turn', left.gamepad.axes[2] || 0);
+    if (turn) boardRoot.rotation.y -= turn * TURN_STEP;
+  }
+}
+
+function menuInput(right) {
+  const m = menuState.menu;
+  const before = m.selected;
+  let hovered = -1;
+  laser.visible = false;
+  if (right) {
+    const { o, d } = aimOf(right);
+    raycaster.set(o, d);
+    raycaster.far = 5;
+    const hit = raycaster.intersectObject(menuPanel.mesh)[0];
+    if (hit) {
+      const { width: w, height: h } = menuPanel.canvas;
+      hovered = m.itemAt(hit.uv.x * w, (1 - hit.uv.y) * h);
+      if (hovered >= 0) m.selected = hovered;
+    }
+    laser.position.copy(o);
+    laser.lookAt(o.clone().add(d));
+    laser.scale.z = hit ? hit.distance : 3;
+    laser.visible = true;
+    const stick = crossed('rot_y', -(right.gamepad.axes[3] || 0));
+    if (stick) m.move(-stick);
+    if (m.selected !== before) buzz('menu');
+    const use = crossed('use', right.gamepad.buttons[0].value);
+    if ((use > 0 && hovered >= 0) || pressed('a', right.gamepad.buttons[4])) menuAction();
+  }
+}
+
+function updateHands() {
+  const right = handOf('right');
+  outline.visible = false;
+  handDot.visible = !!right;
+  let look = null, at = null;
+  if (right) {
+    const p = heldPoint(right);
+    handDot.position.copy(p);
+    if (!menuState.menu && game.state !== L.WON && boardRoot.visible) {
+      const local = boardRoot.worldToLocal(p.clone());
+      const cell = layout.cellAt(local);
+      const status = game.cellStatus(cell);
+      if (status === 'out') { look = C.GHOST_OK; at = local; }
+      else {
+        const colour = { place: C.GHOST_OK, edit: C.GHOST_EDIT }[status] || C.GHOST_BAD;
+        if (status !== 'edit') { look = colour; at = layout.center(cell); }
+        outline.position.copy(layout.center(cell));
+        outline.material.color.copy(colorOf(colour));
+        outline.visible = true;
+      }
+    }
+  }
+  const ghostKey = look ? `${game.kind}|${game.ports && game.ports.map(key).join(';')}|${look}` : '';
+  if (ghostKey !== (ghost && ghost.userData.key)) {
+    setGhost(look, at || new V3());
+    if (ghost) ghost.userData.key = ghostKey;
+  }
+  if (ghost && at) ghost.position.copy(at);
+  if (!menuState.menu) laser.visible = false;
+}
+
+// ------------------------------------------------------------ slučka
+function updateWorld(dt) {
+  const g = game;
+  if (!menuState.menu) {
+    g.update(dt);
+    for (const [cell, port] of g.activeLeaks()) emitDrops(layout.portEnd(cell, port), port, dt);
+    stepDrops(dt);
+    if (g.state === L.WON) {
+      // ulož hneď pri výhre, nie až pri menu
+      if (g.levelIndex + 1 > unlocked) {
+        unlocked = Math.min(g.levelIndex + 1, LEVELS.length - 1);
+        localStorage.setItem(UNLOCK_KEY, String(unlocked));
+      }
+      wonTimer += dt;
+      if (wonTimer >= WON_MENU_DELAY) openMenu(wonMenu(g.levelIndex));
+    }
+  }
+  const events = g.events;
+  g.events = [];
+  playEvents(events);
+  for (const [name] of events) buzz(name);
+  if (g.changed) { g.changed = false; buildPieces(); }
+  updateWater();
+}
+
+const clock = new THREE.Clock();
+let xrTime = 0;
+renderer.setAnimationLoop((time, frame) => {
+  if (frame) updateRoom(frame);
+  const dt = Math.min(clock.getDelta(), 0.1);
+  if (renderer.xr.isPresenting) {
+    xrTime += dt;
+    if (!started && xrTime > ROOM_WAIT && camera.position.lengthSq() > 0) {
+      started = true;
+      placeBoard();
+      openMenu(startMenu());
+    }
+    if (started) {
+      handleInput();
+      updateWorld(dt);
+      updateHands();
+      if (menuState.menu) menuPanel.refresh(menuState.menu.key());
+      else hand.refresh(JSON.stringify([game.levelIndex, game.message, game.kind, game.partsLeft()]));
+    }
+  } else if (started) {
+    started = false;
+    xrTime = 0;
+    closeMenu();
+    boardRoot.visible = false;
+    waterStop();
+    if (game.state === L.FLOWING) game.stopWater();
+  }
+  renderer.render(scene, camera);
+});
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// pre testy bez headsetu
+window.plumber = { L, get game() { return game; }, loadLevel, placeBoard, buildPieces, layout, boardRoot, scene,
+                   camera, pieceLocal, menuState, openMenu, startMenu, levelsMenu, menuPanel, hand, updateWorld,
+                   updateHands, emitDrops, stepDrops, drops, findTables, room, setMode: m => { mode = m; } };
+</script>
+</body>
+</html>
