@@ -38,14 +38,14 @@
 <body>
 <p><a href="../" style="color:#9cf">← späť na zoznam</a></p>
 <p>Portály: roboty vychádzajú zo stien tvojej izby, ty ich strieľaš. Otvor v prehliadači v Queste a stlač tlačidlo dole.
-   <small>(verzia 6)</small></p>
+   <small>(verzia 7)</small></p>
 <script type="module">
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 const V3 = THREE.Vector3;
 
 // ------------------------------------------------------------ nastavenia
-const VERSION = 'v6';
+const VERSION = 'v7';
 const MAX_HEARTS = 5;
 const ROBOT_HP = 2;          // koľko zásahov robot vydrží
 const ROBOT_SPEED = 0.45;    // m/s, keď vychádza z portálu
@@ -105,6 +105,7 @@ button.onclick = async () => {
     try { session = await navigator.xr.requestSession('immersive-ar', depth); }
     catch (e) { session = await navigator.xr.requestSession('immersive-ar', base); }
     await renderer.xr.setSession(session);
+    requestRate(session);
     button.textContent = 'STOP AR';
     session.addEventListener('end', () => { button.textContent = `START AR (${VERSION})`; });
   } catch (e) {
@@ -231,6 +232,28 @@ let gt = 0;                  // herný čas (stojí, keď je otvorené menu)
 const BEST_KEY = 'portaly-best';
 const bestScore = () => Number(localStorage.getItem(BEST_KEY)) || 0;
 
+// frekvencia obrazu: prehliadač v Queste inak beží na 72 Hz; pýtame si TARGET_HZ a fps meriame každú sekundu
+const TARGET_HZ = 90;
+const perf = { fps: 0, frames: 0, since: 0 };
+function requestRate(session) {
+  const rates = session.supportedFrameRates;
+  if (!rates || !session.updateTargetFrameRate) return;
+  const ok = [...rates].filter(r => r <= TARGET_HZ);
+  if (ok.length) session.updateTargetFrameRate(Math.max(...ok)).catch(() => {});
+}
+function countFrame(time) {
+  perf.frames++;
+  if (time - perf.since >= 1000) {
+    perf.fps = perf.since ? Math.round(perf.frames * 1000 / (time - perf.since)) : 0;
+    perf.frames = 0;
+    perf.since = time;
+  }
+}
+const rateText = () => {
+  const s = renderer.xr.getSession();
+  return `${s && s.frameRate ? Math.round(s.frameRate) + ' Hz · ' : ''}${perf.fps} fps`;
+};
+
 const help = makePanel(0.16, 0.11, 512, (g, w, h) => {
   g.clearRect(0, 0, w, h);
   roundRect(g, 0, 0, w, h, 24, 'rgba(20, 30, 50, 0.85)');
@@ -248,6 +271,7 @@ const help = makePanel(0.16, 0.11, 512, (g, w, h) => {
    `Y – menu · rekord ${bestScore()}`].forEach((t, i) => g.fillText(t, 24, 145 + i * 38));
   g.fillStyle = '#9cf';
   g.font = '24px sans-serif';
+  g.fillText(`Obraz: ${rateText()}`, 24, 290);
   g.fillText(`Steny: ${game.walls} · zakrývanie: ${occlusionText()}`, 24, h - 14);
 });
 help.mesh.position.set(0, 0.07, 0.06);
@@ -1331,6 +1355,7 @@ function resetAll() {
 }
 
 renderer.setAnimationLoop((time, frame) => {
+  countFrame(time);
   if (frame) updateRoom(frame);
   const dt = Math.min(clock.getDelta(), 0.05);
   if (renderer.xr.isPresenting) {
@@ -1355,7 +1380,7 @@ renderer.setAnimationLoop((time, frame) => {
   hurtSphere.position.copy(camera.position);
   hurtSphere.material.opacity = Math.max(0, hurtSphere.material.opacity - dt * 1.5);
   if (msg.panel.mesh.visible && gt > msg.until) msg.panel.mesh.visible = false;
-  help.refresh(`${game.state} ${game.wave} ${game.score} ${game.hearts} ${game.walls} ${occlusionText()}`);
+  help.refresh(`${rateText()} ${game.state} ${game.wave} ${game.score} ${game.hearts} ${game.walls} ${occlusionText()}`);
   updateOcclusion();
   renderer.render(scene, camera);
   if (renderer.xr.isPresenting && game.state === 'wait' && xrTime > ROOM_WAIT &&

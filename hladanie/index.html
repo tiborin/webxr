@@ -33,12 +33,12 @@
 <body>
 <p><a href="../" style="color:#9cf">← späť na zoznam</a></p>
 <p>Hľadanie v izbe: nájdi drahokamy schované v tvojej izbe. Otvor v prehliadači v Queste a stlač tlačidlo dole.
-   <small>(verzia 2)</small></p>
+   <small>(verzia 3)</small></p>
 <script type="module">
 import * as THREE from 'three';
 
 // ------------------------------------------------------------ nastavenia
-const VERSION = 'v2';
+const VERSION = 'v3';
 const COUNTS = [5, 8, 12];   // koľko drahokamov schovať (menu Počet)
 const GEM_R = 0.05;          // polomer drahokamu (m)
 const TOUCH = 0.18;          // ovládač bližšie ako toto k drahokamu = zobral si ho
@@ -82,6 +82,7 @@ button.onclick = async () => {
     try { session = await navigator.xr.requestSession('immersive-ar', depth); }
     catch (e) { session = await navigator.xr.requestSession('immersive-ar', base); }   // bez hĺbky
     await renderer.xr.setSession(session);
+    requestRate(session);
     button.textContent = 'STOP AR';
     session.addEventListener('end', () => { button.textContent = `START AR (${VERSION})`; });
   } catch (e) {
@@ -154,6 +155,28 @@ const game = { count: 8, gems: [], found: 0, time: 0, state: 'wait', start: new 
                newBest: false };
 
 // nápoveda na ľavej ruke
+// frekvencia obrazu: prehliadač v Queste inak beží na 72 Hz; pýtame si TARGET_HZ a fps meriame každú sekundu
+const TARGET_HZ = 90;
+const perf = { fps: 0, frames: 0, since: 0 };
+function requestRate(session) {
+  const rates = session.supportedFrameRates;
+  if (!rates || !session.updateTargetFrameRate) return;
+  const ok = [...rates].filter(r => r <= TARGET_HZ);
+  if (ok.length) session.updateTargetFrameRate(Math.max(...ok)).catch(() => {});
+}
+function countFrame(time) {
+  perf.frames++;
+  if (time - perf.since >= 1000) {
+    perf.fps = perf.since ? Math.round(perf.frames * 1000 / (time - perf.since)) : 0;
+    perf.frames = 0;
+    perf.since = time;
+  }
+}
+const rateText = () => {
+  const s = renderer.xr.getSession();
+  return `${s && s.frameRate ? Math.round(s.frameRate) + ' Hz · ' : ''}${perf.fps} fps`;
+};
+
 const help = makePanel(0.16, 0.11, 512, (g, w, h) => {
   g.clearRect(0, 0, w, h);
   roundRect(g, 0, 0, w, h, 24, 'rgba(20, 30, 50, 0.85)');
@@ -168,6 +191,7 @@ const help = makePanel(0.16, 0.11, 512, (g, w, h) => {
                  best ? `Najlepší čas (${game.count}): ${clockText(best)}` : `Najlepší čas (${game.count}): –`];
   lines.forEach((t, i) => g.fillText(t, 24, 100 + i * 48));
   g.fillStyle = '#9cf';
+  g.fillText(`Obraz: ${rateText()}`, 24, 292);
   g.font = '24px sans-serif';
   g.fillText(`Nábytok v izbe: ${furnitureCount} · zakrývanie: ${occlusionText()}`, 24, h - 14);
 });
@@ -796,6 +820,7 @@ function updateOcclusion() {
 const clock = new THREE.Clock();
 let xrTime = 0;              // ako dlho beží AR (na čakanie na izbu)
 renderer.setAnimationLoop((time, frame) => {
+  countFrame(time);
   if (frame) updateRoom(frame);
   const dt = Math.min(clock.getDelta(), 0.05);
   const t = clock.elapsedTime;
@@ -819,7 +844,7 @@ renderer.setAnimationLoop((time, frame) => {
   updateBursts(dt);
   updateRoomView(t);
   if (msg.panel.mesh.visible && t > msg.until) msg.panel.mesh.visible = false;
-  help.refresh(`${game.state} ${game.found} ${game.gems.length} ${Math.floor(game.time)} ${game.count} ` +
+  help.refresh(`${rateText()} ${game.state} ${game.found} ${game.gems.length} ${Math.floor(game.time)} ${game.count} ` +
                `${furnitureCount} ${occlusionText()}`);
   updateOcclusion();
   renderer.render(scene, camera);

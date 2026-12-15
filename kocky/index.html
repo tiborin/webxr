@@ -38,7 +38,7 @@
 </head>
 <body>
 <p><a href="../" style="color:#9cf">← späť na zoznam</a></p>
-<p>Kocky v zmiešanej realite. Otvor túto stránku v prehliadači v Queste a stlač tlačidlo dole. <small>(verzia 10)</small></p>
+<p>Kocky v zmiešanej realite. Otvor túto stránku v prehliadači v Queste a stlač tlačidlo dole. <small>(verzia 12)</small></p>
 <script type="module">
 import * as THREE from 'three';
 
@@ -69,7 +69,7 @@ document.body.appendChild(renderer.domElement);
 // tlačidlo „START AR“ – spustí sedenie 'immersive-ar' (passthrough) so skutočnou podlahou.
 // (Hotové ARButton z three.js nepoužívame: natvrdo zapína 'local', kde y = 0 je výška hlavy.)
 const button = document.createElement('button');
-button.textContent = 'START AR (v11)';
+button.textContent = 'START AR (v12)';
 button.style.cssText = 'position:absolute; bottom:20px; left:50%; transform:translateX(-50%);' +
                        'padding:16px 32px; font-size:20px; border-radius:8px;';
 document.body.appendChild(button);
@@ -86,6 +86,7 @@ button.onclick = async () => {
     try { session = await navigator.xr.requestSession('immersive-ar', depth); }
     catch (e) { session = await navigator.xr.requestSession('immersive-ar', base); }   // bez hĺbky
     await renderer.xr.setSession(session);
+    requestRate(session);
     button.textContent = 'STOP AR';
     session.addEventListener('end', () => { button.textContent = 'START AR'; });
   } catch (e) {
@@ -312,6 +313,28 @@ function roundRect(g, x, y, w, h, r, fill) {
 }
 
 // nápoveda na ľavej ruke: nad chrbtom ruky, sklopená k tebe
+// frekvencia obrazu: prehliadač v Queste inak beží na 72 Hz; pýtame si TARGET_HZ a fps meriame každú sekundu
+const TARGET_HZ = 90;
+const perf = { fps: 0, frames: 0, since: 0 };
+function requestRate(session) {
+  const rates = session.supportedFrameRates;
+  if (!rates || !session.updateTargetFrameRate) return;
+  const ok = [...rates].filter(r => r <= TARGET_HZ);
+  if (ok.length) session.updateTargetFrameRate(Math.max(...ok)).catch(() => {});
+}
+function countFrame(time) {
+  perf.frames++;
+  if (time - perf.since >= 1000) {
+    perf.fps = perf.since ? Math.round(perf.frames * 1000 / (time - perf.since)) : 0;
+    perf.frames = 0;
+    perf.since = time;
+  }
+}
+const rateText = () => {
+  const s = renderer.xr.getSession();
+  return `${s && s.frameRate ? Math.round(s.frameRate) + ' Hz · ' : ''}${perf.fps} fps`;
+};
+
 const help = makePanel(0.16, 0.11, 512, (g, w, h) => {
   g.clearRect(0, 0, w, h);
   roundRect(g, 0, 0, w, h, 24, 'rgba(20, 30, 50, 0.85)');
@@ -323,6 +346,7 @@ const help = makePanel(0.16, 0.11, 512, (g, w, h) => {
                  'A / X na zemi – tu je podlaha', 'Y – menu'];
   lines.forEach((t, i) => g.fillText(t, 24, 100 + i * 50));
   g.fillStyle = '#9cf';
+  g.fillText(`Obraz: ${rateText()}`, 24, 295);
   g.font = '24px sans-serif';
   g.fillText(`Quest poslal: ${room.planes.size} plôch, ${room.meshes.size} sietí · zakrývanie: ${occlusionText()}`, 24, h - 18);
 });
@@ -787,6 +811,7 @@ function updateOcclusion() {
 // ------------------------------------------------------------ slučka (každý snímok)
 const clock = new THREE.Clock();
 renderer.setAnimationLoop((time, frame) => {
+  countFrame(time);
   if (frame) updateRoom(frame);                      // frame = údaje z okuliarov pre tento snímok
   const dt = Math.min(clock.getDelta(), 0.05);
   const t = clock.elapsedTime;
@@ -795,7 +820,7 @@ renderer.setAnimationLoop((time, frame) => {
   for (const hand of hands) remember(hand, t);
   if (menu.open) updateMenu();
   else { physics(dt); highlight(); }
-  help.refresh(`${cubes.length} ${shape} ${room.mode} ${room.planes.size} ${room.meshes.size} ${occlusionText()}`);
+  help.refresh(`${rateText()} ${cubes.length} ${shape} ${room.mode} ${room.planes.size} ${room.meshes.size} ${occlusionText()}`);
   updateOcclusion();
   renderer.render(scene, camera);                    // pre obe oči to urobí three.js
   // poloha hlavy je v kamere až po prvom vykreslení v AR

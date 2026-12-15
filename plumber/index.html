@@ -30,7 +30,7 @@
 <body>
 <p><a href="../" style="color:#9cf">← späť na zoznam</a></p>
 <p>Plumber: postav potrubie od čerpadla k nádržiam na stole alebo v izbe. Otvor v prehliadači v Queste a stlač tlačidlo dole.
-   <small>(verzia 2)</small></p>
+   <small>(verzia 3)</small></p>
 <script type="module">
 import * as THREE from 'three';
 import * as L from './logic.js';
@@ -38,7 +38,7 @@ const V3 = THREE.Vector3;
 const { LEVELS, NAMES, key } = L;
 
 // ------------------------------------------------------------ nastavenia
-const VERSION = 'v2';
+const VERSION = 'v3';
 const CELL = 0.4;                // bunka v jednotkách plochy (ako v Pythone)
 const TABLE_CELL = 0.11;         // pri „stole“ má bunka v skutočnosti 11 cm
 const GRID_GAP = 0.6;            // „izba“: plocha začína takto pred tebou
@@ -90,6 +90,7 @@ button.onclick = async () => {
     const session = await navigator.xr.requestSession('immersive-ar', {
       requiredFeatures: ['local-floor'], optionalFeatures: ['plane-detection', 'mesh-detection'] });
     await renderer.xr.setSession(session);
+    requestRate(session);
     button.textContent = 'STOP AR';
     session.addEventListener('end', () => { button.textContent = `START AR (${VERSION})`; });
   } catch (e) {
@@ -750,6 +751,28 @@ function wrap(g, text, width) {
 const CONTROLS = [['Spúšť', 'vložiť / ventil'], ['Grip', 'vziať späť'], ['Pravá páčka', 'otáčať diel'],
                   ['A / B', 'ďalší / predošlý diel'], ['X', 'pustiť / zastaviť vodu'], ['Y', 'menu'],
                   ['Ľavá páčka ←→', 'otočiť plochu'], ['Ľavý grip', 'chytiť plochu']];
+// frekvencia obrazu: prehliadač v Queste inak beží na 72 Hz; pýtame si TARGET_HZ a fps meriame každú sekundu
+const TARGET_HZ = 90;
+const perf = { fps: 0, frames: 0, since: 0 };
+function requestRate(session) {
+  const rates = session.supportedFrameRates;
+  if (!rates || !session.updateTargetFrameRate) return;
+  const ok = [...rates].filter(r => r <= TARGET_HZ);
+  if (ok.length) session.updateTargetFrameRate(Math.max(...ok)).catch(() => {});
+}
+function countFrame(time) {
+  perf.frames++;
+  if (time - perf.since >= 1000) {
+    perf.fps = perf.since ? Math.round(perf.frames * 1000 / (time - perf.since)) : 0;
+    perf.frames = 0;
+    perf.since = time;
+  }
+}
+const rateText = () => {
+  const s = renderer.xr.getSession();
+  return `${s && s.frameRate ? Math.round(s.frameRate) + ' Hz · ' : ''}${perf.fps} fps`;
+};
+
 const hand = makePanel(0.2, 0.2375, 640, (g, w, h) => {
   g.clearRect(0, 0, w, h);
   g.fillStyle = rgb(16, 20, 28, 0.88);
@@ -785,13 +808,17 @@ const hand = makePanel(0.2, 0.2375, 640, (g, w, h) => {
   y += 12;
   g.font = '21px sans-serif';
   for (const [btn, action] of CONTROLS) {
-    if (y > h - 8) break;
+    if (y > h - 40) break;
     g.fillStyle = rgb(120, 200, 255);
     g.fillText(btn, 16, y);
     g.fillStyle = rgb(205, 210, 220);
     g.fillText(action, 230, y);
     y += 27;
   }
+  g.fillStyle = rgb(120, 140, 170);
+  g.textAlign = 'right';
+  g.fillText(`Obraz: ${rateText()}`, w - 16, h - 12);
+  g.textAlign = 'left';
 });
 hand.mesh.position.set(0, 0.09, 0.05);               // nad ľavou rukou, naklonený k tebe
 hand.mesh.rotation.x = -Math.PI / 4;
@@ -1150,6 +1177,7 @@ function updateWorld(dt) {
 const clock = new THREE.Clock();
 let xrTime = 0;
 renderer.setAnimationLoop((time, frame) => {
+  countFrame(time);
   if (frame) updateRoom(frame);
   const dt = Math.min(clock.getDelta(), 0.1);
   if (renderer.xr.isPresenting) {
@@ -1164,7 +1192,7 @@ renderer.setAnimationLoop((time, frame) => {
       updateWorld(dt);
       updateHands();
       if (menuState.menu) menuPanel.refresh(menuState.menu.key());
-      else hand.refresh(JSON.stringify([game.levelIndex, game.message, game.kind, game.partsLeft()]));
+      else hand.refresh(JSON.stringify([rateText(), game.levelIndex, game.message, game.kind, game.partsLeft()]));
     }
   } else if (started) {
     started = false;
