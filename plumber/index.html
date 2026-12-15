@@ -7,6 +7,7 @@
     pravá páčka      ←→ otočiť diel, ↑↓ preklopiť ho          A / B        ďalší / predošlý diel
     X                pustiť / zastaviť vodu                     Y            menu
     ľavá páčka ←→    otočiť celú plochu (po 30°)
+    ľavý grip        držať = chytiť plochu a preniesť ju; pustíš = dosadne na stôl pod ňou
   Veľkosť (menu): „stôl“ = celá úroveň ako model na skutočnom stole zo Space Setupu (bunka TABLE_CELL),
   „izba“ = skutočná veľkosť ako v Python verzii (bunka 40 cm) na podlahe pred tebou. Okolo plochy
   normálne chodíš. Postup (odomknuté úrovne) sa ukladá v prehliadači (localStorage).
@@ -29,7 +30,7 @@
 <body>
 <p><a href="../" style="color:#9cf">← späť na zoznam</a></p>
 <p>Plumber: postav potrubie od čerpadla k nádržiam na stole alebo v izbe. Otvor v prehliadači v Queste a stlač tlačidlo dole.
-   <small>(verzia 1)</small></p>
+   <small>(verzia 2)</small></p>
 <script type="module">
 import * as THREE from 'three';
 import * as L from './logic.js';
@@ -37,7 +38,7 @@ const V3 = THREE.Vector3;
 const { LEVELS, NAMES, key } = L;
 
 // ------------------------------------------------------------ nastavenia
-const VERSION = 'v1';
+const VERSION = 'v2';
 const CELL = 0.4;                // bunka v jednotkách plochy (ako v Pythone)
 const TABLE_CELL = 0.11;         // pri „stole“ má bunka v skutočnosti 11 cm
 const GRID_GAP = 0.6;            // „izba“: plocha začína takto pred tebou
@@ -48,7 +49,9 @@ const HAND_REACH = { stol: 0.07, izba: 0.12 };   // diel je takto pred ovládač
 const WON_MENU_DELAY = 2.5;
 const ROOM_WAIT = 1.5;           // po štarte počkaj na stoly zo Space Setupu (s)
 const TURN_STEP = Math.PI / 6;   // ľavá páčka otočí plochu o 30°
-const UNLOCK_KEY = 'plumber-unlocked', MODE_KEY = 'plumber-mode';
+const SNAP_DOWN = 0.15, SNAP_UP = 0.10;   // pustená plocha dosadne na povrch 15 cm pod ňou až 10 cm nad jej spodkom (zatlačená do stola)
+const UNLOCK_KEY = 'plumber-unlocked', MODE_KEY = 'plumber-mode', ZOOM_KEY = 'plumber-zoom-';
+const ZOOMS = [0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1, 1.15, 1.3, 1.5, 1.75, 2];   // mierka z menu, osobitne pre stôl a izbu
 
 const C = {
   FLOOR_A: [0.36, 0.37, 0.39], FLOOR_B: [0.31, 0.32, 0.34],
@@ -191,7 +194,8 @@ function playEvents(events) {
 const HAPTICS = { place: ['r', 0.08, 0.7], remove: ['r', 0.06, 0.5], rotate: ['r', 0.025, 0.35],
                   select: ['r', 0.025, 0.35], valve: ['r', 0.12, 0.6], fail: ['r', 0.05, 0.3],
                   leak: ['lr', 0.3, 0.8], tank: ['lr', 0.15, 0.5], won: ['lr', 0.8, 1.0],
-                  failed: ['lr', 0.5, 0.8], menu: ['r', 0.03, 0.5] };
+                  failed: ['lr', 0.5, 0.8], menu: ['r', 0.03, 0.5],
+                  grab: ['l', 0.06, 0.6], drop: ['l', 0.1, 0.7] };
 function buzz(name) {
   const h = HAPTICS[name];
   if (!h) return;
@@ -618,8 +622,44 @@ function findTables() {
   return out;
 }
 
+// najvyšší povrch (podlaha, vodorovná plocha, vrch nábytku) pod bodom p v pásme SNAP_DOWN..SNAP_UP
+function insidePoly(poly, x, z) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[i], b = poly[j];
+    if ((a.z > z) !== (b.z > z) && x < (b.x - a.x) * (z - a.z) / (b.z - a.z) + a.x) inside = !inside;
+  }
+  return inside;
+}
+function surfaceBelow(p) {
+  const tops = [0];                                   // podlaha
+  const inv = new THREE.Matrix4();
+  for (const it of room.planes.values()) {
+    if (!it.horizontal || /ceiling/.test(it.label) || it.localPoly.length < 3) continue;
+    const q = p.clone().applyMatrix4(inv.copy(it.matrix).invert());
+    if (insidePoly(it.localPoly, q.x, q.z)) tops.push(new V3().setFromMatrixPosition(it.matrix).y);
+  }
+  for (const it of room.meshes.values()) {
+    if (/wall|ceiling|floor|global mesh/.test(it.label)) continue;
+    const q = p.clone().applyMatrix4(inv.copy(it.matrix).invert());
+    if (q.x < it.min.x || q.x > it.max.x || q.z < it.min.z || q.z > it.max.z) continue;
+    tops.push(new V3(q.x, it.max.y, q.z).applyMatrix4(it.matrix).y);
+  }
+  const ok = tops.filter(t => t <= p.y + SNAP_UP && t >= p.y - SNAP_DOWN);
+  return ok.length ? Math.max(...ok) : null;
+}
+
 // ------------------------------------------------------------ umiestnenie plochy
 let mode = localStorage.getItem(MODE_KEY) === 'izba' ? 'izba' : 'stol';
+const zoomOf = m => { const z = Number(localStorage.getItem(ZOOM_KEY + m)); return ZOOMS.includes(z) ? z : 1; };
+const boardScale = () => (mode === 'stol' ? TABLE_CELL / CELL : 1) * zoomOf(mode);
+// zmenší / zväčší plochu na mieste (stred spodku plochy ostáva, kde je)
+function zoomBoard(step) {
+  const i = Math.max(0, Math.min(ZOOMS.length - 1, ZOOMS.indexOf(zoomOf(mode)) + step));
+  localStorage.setItem(ZOOM_KEY + mode, ZOOMS[i]);
+  boardRoot.scale.setScalar(boardScale());
+  dropPoints.material.size = 0.02 * boardScale();
+}
 let placedOn = '';                       // 'stôl' | 'vo vzduchu' | 'podlaha'
 
 function headForward() {
@@ -629,7 +669,7 @@ function headForward() {
 }
 
 function placeBoard() {
-  const s = mode === 'stol' ? TABLE_CELL / CELL : 1;
+  const s = boardScale();
   boardRoot.scale.setScalar(s);
   const head = camera.position.clone();
   const fwd = headForward();
@@ -709,7 +749,7 @@ function wrap(g, text, width) {
 // ľavá ruka: úroveň, správa, dielce, ovládanie (hud.paint_hand)
 const CONTROLS = [['Spúšť', 'vložiť / ventil'], ['Grip', 'vziať späť'], ['Pravá páčka', 'otáčať diel'],
                   ['A / B', 'ďalší / predošlý diel'], ['X', 'pustiť / zastaviť vodu'], ['Y', 'menu'],
-                  ['Ľavá páčka ←→', 'otočiť plochu']];
+                  ['Ľavá páčka ←→', 'otočiť plochu'], ['Ľavý grip', 'chytiť plochu']];
 const hand = makePanel(0.2, 0.2375, 640, (g, w, h) => {
   g.clearRect(0, 0, w, h);
   g.fillStyle = rgb(16, 20, 28, 0.88);
@@ -776,14 +816,16 @@ class Menu {
   key() { return JSON.stringify([this.kind, this.title, this.subtitle, this.items, this.selected, mode]); }
 }
 const sizeItem = () => [`Veľkosť: ${mode === 'stol' ? 'stôl' : 'izba'}`, ['size']];
+const zoomItems = () => [[`Zmenšiť plochu (teraz ${Math.round(zoomOf(mode) * 100)} %)`, ['zoom', -1]],
+                         ['Zväčšiť plochu', ['zoom', 1]]];
 const startMenu = () => {
   const level = Math.min(unlocked, LEVELS.length - 1);
   return new Menu('start', 'PLUMBER', [[`Hrať – úroveň ${level + 1}`, ['play', level]], ['Vybrať úroveň', ['levels']],
-                                       sizeItem(), ['Premiestniť plochu sem', ['move']], ['Koniec', ['quit']]],
+                                       sizeItem(), ...zoomItems(), ['Premiestniť plochu sem', ['move']], ['Koniec', ['quit']]],
                   'Spoj čerpadlo s nádržami a pusti vodu.');
 };
 const pauseMenu = level => new Menu('pause', 'PAUZA', [['Pokračovať', ['resume']], ['Reštart úrovne', ['play', level]],
-                                                       ['Vybrať úroveň', ['levels']], sizeItem(),
+                                                       ['Vybrať úroveň', ['levels']], sizeItem(), ...zoomItems(),
                                                        ['Premiestniť plochu sem', ['move']], ['Koniec', ['quit']]],
                                     `Úroveň ${level + 1}: ${LEVELS[level].name}`);
 function wonMenu(level) {
@@ -873,6 +915,13 @@ function toggleMenu() {
   else if (menuState.menu.kind === 'pause') closeMenu();
 }
 
+// popisy položiek veľkosti a mierky po zmene (menu ostáva otvorené)
+function refreshItems(m) {
+  const z = zoomItems();
+  m.items = m.items.map(it => (it[1][0] === 'size' ? sizeItem().concat([true])
+                               : it[1][0] === 'zoom' && it[1][1] < 0 ? z[0].concat([true]) : it));
+}
+
 function menuAction() {
   const m = menuState.menu;
   if (!m.enabled) { buzz('fail'); return; }
@@ -888,7 +937,10 @@ function menuAction() {
     mode = mode === 'stol' ? 'izba' : 'stol';
     localStorage.setItem(MODE_KEY, mode);
     placeBoard();
-    m.items = m.items.map(it => (it[1][0] === 'size' ? sizeItem().concat([true]) : it));
+    refreshItems(m);
+  } else if (action === 'zoom') {
+    zoomBoard(arg);
+    refreshItems(m);
   } else if (action === 'move') { placeBoard(); closeMenu(); }
   else if (action === 'quit') { closeMenu(); renderer.xr.getSession().end(); }
 }
@@ -931,7 +983,7 @@ function aimOf(h) {
   const d = new V3(0, 0, -1).transformDirection(h.controller.matrixWorld);
   return { o, d };
 }
-const heldPoint = h => { const { o, d } = aimOf(h); return o.addScaledVector(d, HAND_REACH[mode]); };
+const heldPoint = h => { const { o, d } = aimOf(h); return o.addScaledVector(d, HAND_REACH[mode] * Math.min(1, zoomOf(mode))); };
 
 // duch dielca v ruke, obrys bunky, guľka na ruke, lúč pre menu
 let ghost = null;
@@ -959,6 +1011,7 @@ function handleInput() {
   const right = handOf('right'), left = handOf('left');
   if (left && pressed('y', left.gamepad.buttons[5])) toggleMenu();
   if (menuState.menu) { menuInput(right); return; }
+  grabInput(left);
   if (!right) return;
   const gp = right.gamepad;
   const g = game;
@@ -982,6 +1035,33 @@ function handleInput() {
     const turn = crossed('turn', left.gamepad.axes[2] || 0);
     if (turn) boardRoot.rotation.y -= turn * TURN_STEP;
   }
+}
+
+// ľavý grip: plocha drží ruku (posun + otočenie okolo zvislej osi), stále vodorovne
+let grab = null;
+const yawOf = obj => { const f = new V3(0, 0, -1).transformDirection(obj.matrixWorld); return Math.atan2(-f.x, -f.z); };
+function grabInput(left) {
+  const held = !!left && left.gamepad.buttons[1].value > (grab ? 0.3 : 0.6);   // hysterézia
+  if (held && !grab) {
+    const hp = new V3().setFromMatrixPosition(left.grip.matrixWorld);
+    grab = { offset: boardRoot.position.clone().sub(hp), yaw: yawOf(left.grip), boardYaw: boardRoot.rotation.y };
+    buzz('grab');
+  } else if (grab && !held) {
+    grab = null;
+    if (mode === 'izba') boardRoot.position.y = 0;
+    else {
+      const top = surfaceBelow(boardRoot.position);
+      if (top !== null) { boardRoot.position.y = top + 0.003; placedOn = top > 0.05 ? 'stôl' : 'podlaha'; }
+      else placedOn = 'vo vzduchu';
+    }
+    buzz('drop');
+  }
+  if (!grab) return;
+  const hp = new V3().setFromMatrixPosition(left.grip.matrixWorld);
+  const d = yawOf(left.grip) - grab.yaw;
+  boardRoot.position.copy(hp).add(grab.offset.clone().applyAxisAngle(new V3(0, 1, 0), d));
+  if (mode === 'izba') boardRoot.position.y = 0;
+  boardRoot.rotation.set(0, grab.boardYaw + d, 0);
 }
 
 function menuInput(right) {
@@ -1106,7 +1186,7 @@ window.addEventListener('resize', () => {
 // pre testy bez headsetu
 window.plumber = { L, get game() { return game; }, loadLevel, placeBoard, buildPieces, layout, boardRoot, scene,
                    camera, pieceLocal, menuState, openMenu, startMenu, levelsMenu, menuPanel, hand, updateWorld,
-                   updateHands, emitDrops, stepDrops, drops, findTables, room, setMode: m => { mode = m; } };
+                   updateHands, emitDrops, grabInput, surfaceBelow, getGrab: () => grab, stepDrops, drops, findTables, room, setMode: m => { mode = m; }, zoomBoard, startMenu, menuAction };
 </script>
 </body>
 </html>
