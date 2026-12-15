@@ -38,14 +38,14 @@
 <body>
 <p><a href="../" style="color:#9cf">← späť na zoznam</a></p>
 <p>Portály: roboty vychádzajú zo stien tvojej izby, ty ich strieľaš. Otvor v prehliadači v Queste a stlač tlačidlo dole.
-   <small>(verzia 5)</small></p>
+   <small>(verzia 6)</small></p>
 <script type="module">
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 const V3 = THREE.Vector3;
 
 // ------------------------------------------------------------ nastavenia
-const VERSION = 'v5';
+const VERSION = 'v6';
 const MAX_HEARTS = 5;
 const ROBOT_HP = 2;          // koľko zásahov robot vydrží
 const ROBOT_SPEED = 0.45;    // m/s, keď vychádza z portálu
@@ -54,6 +54,8 @@ const KEEP_MIN = 1.6, KEEP_MAX = 9.0;    // ďalší bod robota je takto ďaleko
 const TOO_CLOSE = 1.2;       // bližšie k tebe nejde
 const ARENA_R = 12.0;        // roboty chodia najďalej takto od miesta, kde si začal (aj za stenami)
 const PORTAL_DEPTH_MIN = 3.0, PORTAL_DEPTH_MAX = 10.0;   // ako hlboko za stenou stojí portál
+const BOSS_DEPTH_MIN = 8.0, BOSS_DEPTH_MAX = 13.0;       // portál bossa je ďalej (boss je obrovský)
+const BOSS_ARENA_R = 16.0;   // boss smie chodiť takto ďaleko od štartu (aby vyšiel z ďalekého portálu)
 const FIRE_MIN = 2.5, FIRE_MAX = 4.5;   // ako často robot strieľa (s)
 const CHARGE_TIME = 0.6;     // pred výstrelom mu zasvieti zbraň (varovanie)
 const BOLT_SPEED = 2.0;      // strela robota (m/s) – dá sa uhnúť
@@ -480,41 +482,51 @@ function makePortal(spot, big = false) {
 }
 
 // portál stojí PORTAL_DEPTH_MIN..MAX za niektorou stenou, otočený k tebe; bez stien okolo teba
-function choosePortals(k) {
+// prvých `big` portálov je pre bossov: stoja hlbšie (BOSS_DEPTH_*)
+function choosePortals(k, big = 0) {
   const { walls } = findWalls();
   game.walls = walls.length;
   const head = camera.position;
   const poly = floorPoly();
-  const cands = [];
-  for (const w of walls) {
-    for (let i = 0; i < 8; i++) {
-      const s = rand(w.lo, w.hi);
-      const base = w.c.clone().addScaledVector(w.t, s).addScaledVector(w.n, -rand(PORTAL_DEPTH_MIN, PORTAL_DEPTH_MAX));
-      base.y = floorY + PORTAL_Y;
-      if (poly && insidePoly(base.x, base.z, poly)) continue;                // naozaj za stenou, nie v izbe
-      if (Math.hypot(base.x - game.start.x, base.z - game.start.z) > ARENA_R - 0.5) continue;
-      if (Math.hypot(base.x - head.x, base.z - head.z) < 2.0) continue;
-      const n = new V3(head.x - base.x, 0, head.z - base.z).normalize();   // otočený k tebe
-      cands.push({ base, n, wall: w });
+  const candidates = (dMin, dMax, arena) => {
+    const cands = [];
+    for (const w of walls) {
+      for (let i = 0; i < 8; i++) {
+        const s = rand(w.lo, w.hi);
+        const base = w.c.clone().addScaledVector(w.t, s).addScaledVector(w.n, -rand(dMin, dMax));
+        base.y = floorY + PORTAL_Y;
+        if (poly && insidePoly(base.x, base.z, poly)) continue;                // naozaj za stenou, nie v izbe
+        if (Math.hypot(base.x - game.start.x, base.z - game.start.z) > arena - 0.5) continue;
+        if (Math.hypot(base.x - head.x, base.z - head.z) < 2.0) continue;
+        const n = new V3(head.x - base.x, 0, head.z - base.z).normalize();   // otočený k tebe
+        cands.push({ base, n, wall: w });
+      }
     }
-  }
-  cands.sort(() => Math.random() - 0.5);
+    return cands.sort(() => Math.random() - 0.5);
+  };
   const chosen = [];
-  for (const differentWall of [true, false]) {
-    for (const c of cands) {
-      if (chosen.length >= k) break;
-      if (chosen.includes(c)) continue;
-      if (differentWall && chosen.some(o => o.wall === c.wall)) continue;
-      if (chosen.some(o => o.base.distanceTo(c.base) < 1.6)) continue;
-      chosen.push(c);
+  const pick = (cands, upTo) => {
+    for (const differentWall of [true, false]) {
+      for (const c of cands) {
+        if (chosen.length >= upTo) break;
+        if (chosen.includes(c)) continue;
+        if (differentWall && chosen.some(o => o.wall === c.wall)) continue;
+        if (chosen.some(o => o.base.distanceTo(c.base) < 1.6 * (o.big || c.big ? 2 : 1))) continue;
+        chosen.push(c);
+      }
     }
+  };
+  if (big) {
+    pick(candidates(BOSS_DEPTH_MIN, BOSS_DEPTH_MAX, BOSS_ARENA_R).map(c => ({ ...c, big: true })), big);
+    if (chosen.length < big) pick(candidates(PORTAL_DEPTH_MIN, PORTAL_DEPTH_MAX, ARENA_R).map(c => ({ ...c, big: true })), big);
   }
+  pick(candidates(PORTAL_DEPTH_MIN, PORTAL_DEPTH_MAX, ARENA_R), k);
   if (chosen.length) return chosen;
-  // bez stien: portály stoja okolo teba
+  // bez stien: portály stoja okolo teba (bossove ďalej)
   const a0 = Math.random() * Math.PI * 2;
   return Array.from({ length: k }, (_, i) => {
     const a = a0 + i * Math.PI * 2 / k + rand(-0.3, 0.3);
-    const dist = rand(4, 9);
+    const dist = i < big ? rand(9, 13) : rand(4, 9);
     const base = new V3(head.x + Math.cos(a) * dist, floorY + PORTAL_Y, head.z + Math.sin(a) * dist);
     const n = new V3(head.x - base.x, 0, head.z - base.z).normalize();
     return { base, n };
@@ -738,7 +750,7 @@ function dropRobot(r) {
 
 const shielded = r => r.boss && r.guards.some(g => robots.includes(g));
 
-const walkable = p => Math.hypot(p.x - game.start.x, p.z - game.start.z) < ARENA_R &&
+const walkable = (p, r) => Math.hypot(p.x - game.start.x, p.z - game.start.z) < (r && r.boss ? BOSS_ARENA_R : ARENA_R) &&
   !game.boxes.some(b => insideBox(new V3(p.x, floorY + 0.3, p.z), b, 0.25));
 
 // ďalší bod, kam robot pôjde: hocikde na ploche (blízko aj ďaleko od teba), zväčša na tvojej strane
@@ -749,7 +761,7 @@ function pickGoal(r, head) {
     const a = a0 + rand(-1.8, 1.8);
     const d = r.near + (r.far - r.near) * (r.biasNear ? Math.random() ** 2 : Math.random());   // bežný robot častejšie bližšie
     const p = new V3(head.x + Math.cos(a) * d, floorY, head.z + Math.sin(a) * d);
-    if (walkable(p)) return p;
+    if (walkable(p, r)) return p;
   }
   return new V3(head.x, floorY, head.z).lerp(from, 0.8);   // nič voľné: aspoň kúsok k tebe
 }
@@ -759,7 +771,7 @@ function tryMove(r, step, free) {
   const pos = r.group.position;
   for (const s of [step, new V3(step.x, 0, 0), new V3(0, 0, step.z)]) {
     const p = pos.clone().add(s);
-    if (free || walkable(p)) { pos.copy(p); return true; }
+    if (free || walkable(p, r)) { pos.copy(p); return true; }
   }
   return false;
 }
@@ -1158,7 +1170,7 @@ function startWave() {
   const k = Math.min(3, 1 + Math.ceil(game.wave / 2));
   const bosses = game.wave % BOSS_EVERY === 0 ? Math.min(2, game.wave / BOSS_EVERY) : 0;
   // pri boss vlne je prvý portál (prvé dva) veľký – z neho vyjde boss a jeho pomocníci
-  game.portals = choosePortals(Math.max(k, bosses + 1)).map((spot, i) => makePortal(spot, i < bosses));
+  game.portals = choosePortals(Math.max(k, bosses + 1), bosses).map((spot, i) => makePortal(spot, i < bosses));
   game.toSpawn = bosses ? 1 + Math.floor(game.wave / 2) : 2 + game.wave;
   game.bossToSpawn = bosses;
   game.bossAt = gt + 4;
@@ -1354,7 +1366,7 @@ renderer.setAnimationLoop((time, frame) => {
 });
 
 // pre testy bez headsetu
-window.portaly = { renderer, game, robots, bolts, pieces, makePortal, makeRobot, damage, camera, scene, get bossModel() { return bossModel; },
+window.portaly = { renderer, game, robots, room, choosePortals, startWave, bolts, pieces, makePortal, makeRobot, damage, camera, scene, get bossModel() { return bossModel; },
                    step: dt => { gt += dt; updateRobots(dt); updateBolts(dt); updatePieces(dt); } };
 
 window.addEventListener('resize', () => {
