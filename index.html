@@ -8,6 +8,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>WebXR – zmiešaná realita</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon-192.png">
+  <script>if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js', { scope: './' }).catch(() => {});</script>
   <style>
     body { margin: 0; padding: 32px; background: #15202e; color: #eee; font-family: sans-serif; }
     h1 { margin: 0 0 8px; font-size: 40px; }
@@ -24,6 +27,8 @@
 <body>
   <h1>WebXR – zmiešaná realita</h1>
   <p class="hint">Vyber aplikáciu a v nej stlač START AR. V každej: Y = menu (aj Koniec).</p>
+  <p class="hint">Bez internetu: v menu prehliadača (⋯) zvoľ <b>Inštalovať</b> – hry sa objavia v knižnici aplikácií
+     a po prvom spustení fungujú aj offline. Keď je internet, samy sa aktualizujú.</p>
   <div class="apps" id="apps"></div>
 
 <script>

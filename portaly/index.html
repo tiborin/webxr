@@ -27,25 +27,28 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Portály – WebXR</title>
+  <link rel="manifest" href="../manifest.webmanifest">
+  <link rel="icon" href="../icon-192.png">
+  <script>if ('serviceWorker' in navigator) navigator.serviceWorker.register('../sw.js', { scope: '../' }).catch(() => {});</script>
   <style>body { margin: 0; background: #222; color: #eee; font-family: sans-serif; }
          p { padding: 1em; }</style>
   <script type="importmap">
     { "imports": {
-        "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
-        "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/" } }
+        "three": "../lib/three/three.module.js",
+        "three/addons/": "../lib/three/addons/" } }
   </script>
 </head>
 <body>
 <p><a href="../" style="color:#9cf">← späť na zoznam</a></p>
 <p>Portály: roboty vychádzajú zo stien tvojej izby, ty ich strieľaš. Otvor v prehliadači v Queste a stlač tlačidlo dole.
-   <small>(verzia 7)</small></p>
+   <small>(verzia 8)</small></p>
 <script type="module">
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 const V3 = THREE.Vector3;
 
 // ------------------------------------------------------------ nastavenia
-const VERSION = 'v7';
+const VERSION = 'v8';
 const MAX_HEARTS = 5;
 const ROBOT_HP = 2;          // koľko zásahov robot vydrží
 const ROBOT_SPEED = 0.45;    // m/s, keď vychádza z portálu

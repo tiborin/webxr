@@ -19,18 +19,21 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Plumber – WebXR</title>
+  <link rel="manifest" href="../manifest.webmanifest">
+  <link rel="icon" href="../icon-192.png">
+  <script>if ('serviceWorker' in navigator) navigator.serviceWorker.register('../sw.js', { scope: '../' }).catch(() => {});</script>
   <style>body { margin: 0; background: #222; color: #eee; font-family: sans-serif; }
          p { padding: 1em; }</style>
   <script type="importmap">
     { "imports": {
-        "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
-        "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/" } }
+        "three": "../lib/three/three.module.js",
+        "three/addons/": "../lib/three/addons/" } }
   </script>
 </head>
 <body>
 <p><a href="../" style="color:#9cf">← späť na zoznam</a></p>
 <p>Plumber: postav potrubie od čerpadla k nádržiam na stole alebo v izbe. Otvor v prehliadači v Queste a stlač tlačidlo dole.
-   <small>(verzia 3)</small></p>
+   <small>(verzia 4)</small></p>
 <script type="module">
 import * as THREE from 'three';
 import * as L from './logic.js';
@@ -38,7 +41,7 @@ const V3 = THREE.Vector3;
 const { LEVELS, NAMES, key } = L;
 
 // ------------------------------------------------------------ nastavenia
-const VERSION = 'v3';
+const VERSION = 'v4';
 const CELL = 0.4;                // bunka v jednotkách plochy (ako v Pythone)
 const TABLE_CELL = 0.11;         // pri „stole“ má bunka v skutočnosti 11 cm
 const GRID_GAP = 0.6;            // „izba“: plocha začína takto pred tebou

@@ -22,23 +22,26 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Hľadanie v izbe – WebXR</title>
+  <link rel="manifest" href="../manifest.webmanifest">
+  <link rel="icon" href="../icon-192.png">
+  <script>if ('serviceWorker' in navigator) navigator.serviceWorker.register('../sw.js', { scope: '../' }).catch(() => {});</script>
   <style>body { margin: 0; background: #222; color: #eee; font-family: sans-serif; }
          p { padding: 1em; }</style>
   <script type="importmap">
     { "imports": {
-        "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
-        "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/" } }
+        "three": "../lib/three/three.module.js",
+        "three/addons/": "../lib/three/addons/" } }
   </script>
 </head>
 <body>
 <p><a href="../" style="color:#9cf">← späť na zoznam</a></p>
 <p>Hľadanie v izbe: nájdi drahokamy schované v tvojej izbe. Otvor v prehliadači v Queste a stlač tlačidlo dole.
-   <small>(verzia 3)</small></p>
+   <small>(verzia 4)</small></p>
 <script type="module">
 import * as THREE from 'three';
 
 // ------------------------------------------------------------ nastavenia
-const VERSION = 'v3';
+const VERSION = 'v4';
 const COUNTS = [5, 8, 12];   // koľko drahokamov schovať (menu Počet)
 const GEM_R = 0.05;          // polomer drahokamu (m)
 const TOUCH = 0.18;          // ovládač bližšie ako toto k drahokamu = zobral si ho

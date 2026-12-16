@@ -27,18 +27,21 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Kocky – WebXR</title>
+  <link rel="manifest" href="../manifest.webmanifest">
+  <link rel="icon" href="../icon-192.png">
+  <script>if ('serviceWorker' in navigator) navigator.serviceWorker.register('../sw.js', { scope: '../' }).catch(() => {});</script>
   <style>body { margin: 0; background: #222; color: #eee; font-family: sans-serif; }
          p { padding: 1em; }</style>
   <!-- import map: odkiaľ sa stiahne three.js (z internetu, nič netreba inštalovať) -->
   <script type="importmap">
     { "imports": {
-        "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
-        "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/" } }
+        "three": "../lib/three/three.module.js",
+        "three/addons/": "../lib/three/addons/" } }
   </script>
 </head>
 <body>
 <p><a href="../" style="color:#9cf">← späť na zoznam</a></p>
-<p>Kocky v zmiešanej realite. Otvor túto stránku v prehliadači v Queste a stlač tlačidlo dole. <small>(verzia 12)</small></p>
+<p>Kocky v zmiešanej realite. Otvor túto stránku v prehliadači v Queste a stlač tlačidlo dole. <small>(verzia 13)</small></p>
 <script type="module">
 import * as THREE from 'three';
 
@@ -69,7 +72,7 @@ document.body.appendChild(renderer.domElement);
 // tlačidlo „START AR“ – spustí sedenie 'immersive-ar' (passthrough) so skutočnou podlahou.
 // (Hotové ARButton z three.js nepoužívame: natvrdo zapína 'local', kde y = 0 je výška hlavy.)
 const button = document.createElement('button');
-button.textContent = 'START AR (v12)';
+button.textContent = 'START AR (v13)';
 button.style.cssText = 'position:absolute; bottom:20px; left:50%; transform:translateX(-50%);' +
                        'padding:16px 32px; font-size:20px; border-radius:8px;';
 document.body.appendChild(button);
