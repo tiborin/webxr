@@ -37,7 +37,7 @@
 <body>
 <p><a href="../" style="color:#9cf">← späť na zoznam</a></p>
 <p>Modely: tvoje 3D modely v skutočnej veľkosti v izbe. Otvor v prehliadači v Queste a stlač tlačidlo dole.
-   <small>(verzia 1)</small></p>
+   <small>(verzia 2)</small></p>
 <p>Pridať vlastné modely z Questu (.glb): <input id="files" type="file" accept=".glb,.gltf" multiple></p>
 <p id="list"></p>
 <script type="module">
@@ -47,13 +47,14 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 const V3 = THREE.Vector3;
 
 // ------------------------------------------------------------ nastavenia
-const VERSION = 'v1';
+const VERSION = 'v2';
 const PLACE_DIST = 1.2;            // model stojí takto ďaleko pred tebou (+ polovica jeho hĺbky)
 const SANE_MIN = 0.05, SANE_MAX = 5;    // najdlhšia strana mimo tohto rozsahu = zlé jednotky (ako modely/settings.py)
 const FIT_SIZE = 1.0;              // … vtedy ju prispôsobíme na 1 m
 const ZOOM_MIN = 0.05, ZOOM_MAX = 10;
 const TURN_SPEED = 1.6;            // rad/s pri plnej páčke
 const ZOOM_SPEED = 0.9;            // zväčšenie e^(0,9) za sekundu pri plnej páčke
+const SNAP_HOLD = 0.4;             // s – pri prechode cez 100 % sa veľkosť na chvíľu zastaví
 const DEAD = 0.2;                  // mŕtva zóna páčky
 const GRAVITY = 9.81;
 const BACK_TIME = 1.0;             // s – diely sa vrátia na miesto
@@ -500,6 +501,7 @@ const yawOf = obj => { const f = new V3(0, 0, -1).transformDirection(obj.matrixW
 const dz = v => (Math.abs(v) < DEAD ? 0 : (v - Math.sign(v) * DEAD) / (1 - DEAD));
 
 let grab = null;                     // pravý grip: model sa nesie s rukou
+let snapHold = 0;                    // s, kým zväčšovanie stojí na 100 %
 function handleInput(dt) {
   const right = handOf('right'), left = handOf('left');
   if (left && pressed('y', left.gamepad.buttons[5])) menu.open ? closeMenu() : openMenu();
@@ -520,9 +522,12 @@ function handleInput(dt) {
   }
   const turn = dz(gp.axes[2] || 0), size = dz(-(gp.axes[3] || 0));
   if (turn) view.root.rotation.y -= turn * TURN_SPEED * dt;
-  if (size) {
+  snapHold = Math.max(0, snapHold - dt);
+  if (size && snapHold <= 0) {
+    const before = view.zoom;
     view.zoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, view.zoom * Math.exp(size * ZOOM_SPEED * dt)));
-    if (Math.abs(view.zoom - 1) < 0.03) view.zoom = 1;   // skutočná veľkosť „zacvakne“
+    // skutočná veľkosť „zacvakne“: keď cez 100 % prejdeš, na SNAP_HOLD s tam zastane (a jemne zavibruje)
+    if ((before - 1) * (view.zoom - 1) < 0) { view.zoom = 1; snapHold = SNAP_HOLD; buzzRight(0.4, 40); }
     applyScale();
   }
   // nesenie: poloha a otočenie okolo zvislej osi sledujú ruku, po pustení stojí na podlahe
@@ -592,7 +597,7 @@ window.addEventListener('resize', () => {
 });
 
 // pre testy bez headsetu
-window.modely = { view, models, showModel, placeInFront, breakApart, startBack, updateParts, playClip, help, menu,
+window.modely = { handleInput, hands, view, models, showModel, placeInFront, breakApart, startBack, updateParts, playClip, help, menu,
                   camera, scene, renderer, worldScale };
 </script>
 </body>
