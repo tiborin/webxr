@@ -1,0 +1,599 @@
+<!DOCTYPE html>
+<!--
+  Modely – prehliadač 3D modelov (glb / gltf z Blendera) v zmiešanej realite.
+  Model stojí na podlahe tvojej izby v skutočnej veľkosti (1 jednotka v Blenderi = 1 m) a ty ho
+  normálne obchádzaš. Kópia nápadu z games/modely (Python VR), nie import.
+    pravá spúšť        model sa rozpadne na diely (padajú a odrážajú sa od podlahy) / znova = poskladá sa
+    pravý grip         drž = model sa nesie s rukou (posun + otočenie), pustíš = postaví sa na podlahu
+    pravá páčka ←→     otáčať model,  ↑↓ zväčšiť / zmenšiť
+    A / B              ďalší / predošlý model
+    X                  postaviť model pred teba
+    ľavá spúšť         ďalšia animácia (posledná = pokojová poloha)
+    Y                  menu (Pokračovať / Postaviť predo mňa / Skutočná veľkosť / Koniec)
+  Modely: vstavaný boss z Továrne (boss.glb) a súbory, ktoré pridáš na stránke pred štartom
+  (výber súboru z Questu; .glb je najlepší – .gltf len s vloženými dátami). Pridané súbory sa nikam
+  neposielajú a nepamätajú sa (po zatvorení stránky treba pridať znova).
+  Rozpad: každý objekt z Blendera je jeden diel; modely s kostrou (armatúra) sa nerozpadajú.
+  Model väčší ako SANE_MAX alebo menší ako SANE_MIN sa prispôsobí na FIT_SIZE (zle nastavené jednotky).
+-->
+<html lang="sk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Modely – WebXR</title>
+  <link rel="manifest" href="../manifest.webmanifest">
+  <link rel="icon" href="../icon-192.png">
+  <script>if ('serviceWorker' in navigator) navigator.serviceWorker.register('../sw.js', { scope: '../' }).catch(() => {});</script>
+  <style>body { margin: 0; background: #222; color: #eee; font-family: sans-serif; }
+         p { padding: 0 1em; margin: 1em 0; }
+         #files { font-size: 18px; }
+         #list { color: #9cf; }</style>
+  <script type="importmap">
+    { "imports": {
+        "three": "../lib/three/three.module.js",
+        "three/addons/": "../lib/three/addons/" } }
+  </script>
+</head>
+<body>
+<p><a href="../" style="color:#9cf">← späť na zoznam</a></p>
+<p>Modely: tvoje 3D modely v skutočnej veľkosti v izbe. Otvor v prehliadači v Queste a stlač tlačidlo dole.
+   <small>(verzia 1)</small></p>
+<p>Pridať vlastné modely z Questu (.glb): <input id="files" type="file" accept=".glb,.gltf" multiple></p>
+<p id="list"></p>
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+const V3 = THREE.Vector3;
+
+// ------------------------------------------------------------ nastavenia
+const VERSION = 'v1';
+const PLACE_DIST = 1.2;            // model stojí takto ďaleko pred tebou (+ polovica jeho hĺbky)
+const SANE_MIN = 0.05, SANE_MAX = 5;    // najdlhšia strana mimo tohto rozsahu = zlé jednotky (ako modely/settings.py)
+const FIT_SIZE = 1.0;              // … vtedy ju prispôsobíme na 1 m
+const ZOOM_MIN = 0.05, ZOOM_MAX = 10;
+const TURN_SPEED = 1.6;            // rad/s pri plnej páčke
+const ZOOM_SPEED = 0.9;            // zväčšenie e^(0,9) za sekundu pri plnej páčke
+const DEAD = 0.2;                  // mŕtva zóna páčky
+const GRAVITY = 9.81;
+const BACK_TIME = 1.0;             // s – diely sa vrátia na miesto
+const START_WAIT = 0.6;            // s po štarte – počkaj na polohu hlavy
+
+// ------------------------------------------------------------ renderer, tlačidlo, scéna
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+document.body.appendChild(renderer.domElement);
+
+// frekvencia obrazu: prehliadač v Queste inak beží na 72 Hz; pýtame si TARGET_HZ a fps meriame každú sekundu
+const TARGET_HZ = 90;
+const perf = { fps: 0, frames: 0, since: 0 };
+function requestRate(session) {
+  const rates = session.supportedFrameRates;
+  if (!rates || !session.updateTargetFrameRate) return;
+  const ok = [...rates].filter(r => r <= TARGET_HZ);
+  if (ok.length) session.updateTargetFrameRate(Math.max(...ok)).catch(() => {});
+}
+function countFrame(time) {
+  perf.frames++;
+  if (time - perf.since >= 1000) {
+    perf.fps = perf.since ? Math.round(perf.frames * 1000 / (time - perf.since)) : 0;
+    perf.frames = 0;
+    perf.since = time;
+  }
+}
+const rateText = () => {
+  const s = renderer.xr.getSession();
+  return `${s && s.frameRate ? Math.round(s.frameRate) + ' Hz · ' : ''}${perf.fps} fps`;
+};
+
+const button = document.createElement('button');
+button.textContent = `START AR (${VERSION})`;
+button.style.cssText = 'position:absolute; bottom:20px; left:50%; transform:translateX(-50%);' +
+                       'padding:16px 32px; font-size:20px; border-radius:8px;';
+document.body.appendChild(button);
+let startedAt = -1;                // čas štartu relácie (model sa postaví po START_WAIT)
+button.onclick = async () => {
+  const current = renderer.xr.getSession();
+  if (current) { current.end(); return; }
+  try {
+    const session = await navigator.xr.requestSession('immersive-ar', { requiredFeatures: ['local-floor'] });
+    await renderer.xr.setSession(session);
+    requestRate(session);
+    startedAt = clock.elapsedTime;
+    view.placed = false;
+    button.textContent = 'STOP AR';
+    session.addEventListener('end', () => { button.textContent = `START AR (${VERSION})`; closeMenu(); });
+  } catch (e) {
+    button.textContent = 'AR nejde: ' + e.message;
+  }
+};
+if (!navigator.xr) button.textContent = 'Tento prehliadač nevie WebXR (HTTPS?)';
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.01, 60);
+// okolité svetlo (odrazy) – bez neho vyzerajú kovové materiály z Blendera čierne
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environmentIntensity = 0.8;
+scene.add(new THREE.HemisphereLight(0xffffff, 0x555566, 1.2));
+const sun = new THREE.DirectionalLight(0xffffff, 1.6);
+sun.position.set(1.5, 4, 2);
+scene.add(sun);
+const rand = (a, b) => a + Math.random() * (b - a);
+
+// ------------------------------------------------------------ zoznam modelov
+// položka: { name, url } (vstavaný) alebo { name, file } (pridaný zo stránky); gltf = načítaný
+const models = [{ name: 'Boss z Továrne', url: 'boss.glb' }];
+let current = 0;
+const loader = new GLTFLoader();
+const listEl = document.getElementById('list');
+const showList = () => { listEl.textContent = 'Modely: ' + models.map(m => m.name).join(' · '); };
+showList();
+document.getElementById('files').addEventListener('change', e => {
+  for (const file of e.target.files) models.push({ name: file.name.replace(/\.(glb|gltf)$/i, ''), file });
+  showList();
+});
+
+function loadModel(entry) {
+  if (!entry.promise) {
+    entry.promise = entry.url
+      ? loader.loadAsync(entry.url)
+      : entry.file.arrayBuffer().then(buf => new Promise((ok, fail) => loader.parse(buf, '', ok, fail)));
+  }
+  return entry.promise;
+}
+
+// ------------------------------------------------------------ zobrazený model
+// root (poloha na podlahe, otočenie) → scaler (mierka) → content (model, spodok na y = 0, stred v x/z)
+const view = { root: new THREE.Group(), scaler: new THREE.Group(), content: null, entry: null,
+               fit: 1, zoom: 1, size: new V3(), parts: [], skinned: false, mixer: null, clips: [],
+               clip: -1, apart: 'no', backT: 0, placed: false, status: 'Načítavam…' };
+view.root.add(view.scaler);
+view.root.visible = false;
+scene.add(view.root);
+
+// mäkký tieň pod modelom (aby „stál“ na podlahe)
+const shadowTex = (() => {
+  const c = document.createElement('canvas');
+  c.width = c.height = 128;
+  const g = c.getContext('2d');
+  const grad = g.createRadialGradient(64, 64, 4, 64, 64, 64);
+  grad.addColorStop(0, 'rgba(0,0,0,0.55)');
+  grad.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 128, 128);
+  return new THREE.CanvasTexture(c);
+})();
+const shadow = new THREE.Mesh(new THREE.PlaneGeometry(1, 1),
+                              new THREE.MeshBasicMaterial({ map: shadowTex, transparent: true, depthWrite: false }));
+shadow.rotation.x = -Math.PI / 2;
+shadow.position.y = 0.003;
+view.scaler.add(shadow);
+
+async function showModel(i) {
+  current = (i + models.length) % models.length;
+  const entry = models[current];
+  view.status = `Načítavam ${entry.name}…`;
+  let gltf;
+  try { gltf = await loadModel(entry); }
+  catch (e) { view.status = `${entry.name}: nedá sa načítať (${e.message || e})`; return; }
+  if (models[current] !== entry) return;            // medzitým si prepol na iný
+  if (view.content) { restoreParts(true); view.scaler.remove(view.content); }
+  if (view.mixer) view.mixer.stopAllAction();
+  const content = gltf.scene;
+  // súbor bez materiálov (len farby vrcholov): glTF by ho bral ako lesklý kov – daj matný povrch
+  if (!(gltf.parser.json.materials || []).length) {
+    content.traverse(o => { if (o.isMesh && o.material) { o.material.metalness = 0.25; o.material.roughness = 0.6; } });
+  }
+  content.position.set(0, 0, 0);
+  content.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(content);
+  const size = box.getSize(new V3()), center = box.getCenter(new V3());
+  content.position.set(-center.x, -box.min.y, -center.z);
+  view.content = content;
+  view.entry = entry;
+  view.size.copy(size);
+  const longest = Math.max(size.x, size.y, size.z);
+  view.fit = longest > SANE_MAX || longest < SANE_MIN ? FIT_SIZE / Math.max(longest, 1e-6) : 1;
+  view.zoom = 1;
+  view.scaler.add(content);
+  const r = Math.max(size.x, size.z) * 0.75;
+  shadow.scale.set(r * 2, r * 2, 1);
+  // diely: každý objekt z Blendera; model s kostrou sa nerozpadá
+  view.parts = [];
+  view.skinned = false;
+  content.traverse(o => {
+    if (o.isSkinnedMesh) view.skinned = true;
+    else if (o.isMesh) view.parts.push(o);
+  });
+  if (view.skinned) view.parts = [];
+  view.apart = 'no';
+  // animácie: začni na tej, čo sa volá idle, inak na prvej
+  view.mixer = gltf.animations.length ? new THREE.AnimationMixer(content) : null;
+  view.clips = gltf.animations;
+  view.clip = -1;
+  if (view.clips.length) playClip(Math.max(0, view.clips.findIndex(c => /idle/i.test(c.name))));
+  applyScale();
+  view.status = '';
+  view.root.visible = renderer.xr.isPresenting && view.placed;
+}
+
+function playClip(i) {
+  if (!view.mixer) return;
+  view.mixer.stopAllAction();
+  view.clip = i;
+  if (i >= 0 && i < view.clips.length) view.mixer.clipAction(view.clips[i]).reset().play();
+}
+
+const applyScale = () => view.scaler.scale.setScalar(view.fit * view.zoom);
+const worldScale = () => view.fit * view.zoom;
+
+function placeInFront() {
+  const head = camera.position;
+  const fwd = new V3(0, 0, -1).applyQuaternion(camera.quaternion).setY(0);
+  if (fwd.lengthSq() < 1e-6) fwd.set(0, 0, -1);
+  fwd.normalize();
+  const depth = view.size.z * worldScale();
+  view.root.position.copy(head).addScaledVector(fwd, PLACE_DIST + depth / 2).setY(0);
+  view.root.rotation.set(0, Math.atan2(head.x - view.root.position.x, head.z - view.root.position.z), 0);   // +z k tebe
+  view.placed = true;
+  view.root.visible = !!view.content;
+}
+
+// ------------------------------------------------------------ rozpad a poskladanie
+// Každý diel dostane „pivot“ v strede svojej geometrie (diely z Blendera majú často počiatok v strede
+// modelu), pivot letí a točí sa; pri poskladaní sa vráti a diel sa vráti k pôvodnému rodičovi.
+const tmpBox = new THREE.Box3();
+function breakApart() {
+  if (!view.parts.length) { view.status = view.skinned ? 'Model s kostrou sa nerozpadá.' : 'Model nemá diely.'; return; }
+  if (view.mixer) view.mixer.timeScale = 0;           // počas rozpadu animácia stojí
+  view.scaler.updateMatrixWorld(true);
+  const s = worldScale();
+  const mid = new V3(0, view.size.y / 2, 0);
+  for (const part of view.parts) {
+    const center = tmpBox.setFromObject(part).getCenter(new V3());
+    view.scaler.worldToLocal(center);
+    const pivot = new THREE.Group();
+    pivot.position.copy(center);
+    view.scaler.add(pivot);
+    pivot.updateMatrixWorld(true);
+    const rest = { parent: part.parent, pos: part.position.clone(), quat: part.quaternion.clone(), scale: part.scale.clone() };
+    pivot.attach(part);
+    const out = center.clone().sub(mid).setY(0);
+    if (out.lengthSq() < 1e-6) out.set(rand(-1, 1), 0, rand(-1, 1));
+    out.normalize();
+    part.userData.fly = {
+      pivot, rest, home: center.clone(),
+      vel: out.multiplyScalar(rand(0.8, 2.2) / s).add(new V3(0, rand(2, 4) / s, 0)),
+      spin: new V3(rand(-1, 1), rand(-1, 1), rand(-1, 1)).multiplyScalar(6),
+      rest_: false,
+    };
+  }
+  view.apart = 'flying';
+  buzzRight(0.7, 80);
+}
+
+function startBack() {
+  for (const part of view.parts) {
+    const f = part.userData.fly;
+    if (!f) continue;
+    f.fromPos = f.pivot.position.clone();
+    f.fromQuat = f.pivot.quaternion.clone();
+  }
+  view.apart = 'back';
+  view.backT = 0;
+  buzzRight(0.4, 60);
+}
+
+// vráti diely k pôvodným rodičom (hneď = bez animácie, napr. pri prepnutí modelu)
+function restoreParts() {
+  for (const part of view.parts) {
+    const f = part.userData.fly;
+    if (!f) continue;
+    f.rest.parent.add(part);
+    part.position.copy(f.rest.pos);
+    part.quaternion.copy(f.rest.quat);
+    part.scale.copy(f.rest.scale);
+    view.scaler.remove(f.pivot);
+    delete part.userData.fly;
+  }
+  view.apart = 'no';
+  if (view.mixer) view.mixer.timeScale = 1;
+}
+
+const q = new THREE.Quaternion(), qid = new THREE.Quaternion();
+function updateParts(dt) {
+  if (view.apart === 'flying') {
+    const s = worldScale();
+    for (const part of view.parts) {
+      const f = part.userData.fly;
+      if (f.rest_) continue;
+      const p = f.pivot;
+      f.vel.y -= GRAVITY / s * dt;
+      p.position.addScaledVector(f.vel, dt);
+      const ang = f.spin.length();
+      if (ang > 0.01) {
+        q.setFromAxisAngle(f.spin.clone().divideScalar(ang), ang * dt);
+        p.quaternion.premultiply(q);
+      }
+      // odraz od podlahy: najnižší roh dielu (jeho kvádra) nesmie byť pod podlahou
+      p.updateMatrixWorld(true);
+      const low = tmpBox.setFromObject(part).min.y - view.root.position.y;
+      if (low < 0) {
+        p.position.y -= low / s;
+        if (f.vel.y < 0) f.vel.y *= -0.35;
+        f.vel.x *= 0.75;
+        f.vel.z *= 0.75;
+        f.spin.multiplyScalar(0.7);
+        if (f.vel.length() * s < 0.12) f.rest_ = true;
+      }
+    }
+  } else if (view.apart === 'back') {
+    view.backT = Math.min(1, view.backT + dt / BACK_TIME);
+    const t = view.backT * view.backT * (3 - 2 * view.backT);   // plynulý rozjazd aj dobeh
+    for (const part of view.parts) {
+      const f = part.userData.fly;
+      f.pivot.position.lerpVectors(f.fromPos, f.home, t);
+      f.pivot.quaternion.slerpQuaternions(f.fromQuat, qid, t);
+    }
+    if (view.backT >= 1) restoreParts();
+  }
+}
+
+// ------------------------------------------------------------ panely
+function makePanel(width, height, pxWidth, draw) {
+  const canvas = document.createElement('canvas');
+  canvas.width = pxWidth;
+  canvas.height = Math.round(pxWidth * height / width);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(width, height),
+                              new THREE.MeshBasicMaterial({ map: texture, transparent: true, depthTest: false }));
+  mesh.renderOrder = 10;
+  const panel = { mesh, canvas, key: null,
+    refresh(key) {
+      if (key === panel.key) return;
+      panel.key = key;
+      draw(canvas.getContext('2d'), canvas.width, canvas.height);
+      texture.needsUpdate = true;
+    } };
+  return panel;
+}
+function roundRect(g, x, y, w, h, r, fill) {
+  g.fillStyle = fill;
+  g.beginPath();
+  g.roundRect(x, y, w, h, r);
+  g.fill();
+}
+const fmt = v => v.toFixed(2).replace('.', ',');
+
+// nápoveda nad ľavou rukou
+const CONTROLS = [['Pravá spúšť', 'rozpadnúť / poskladať'], ['Pravý grip', 'niesť model'],
+                  ['Pravá páčka', '←→ otočiť, ↑↓ veľkosť'], ['A / B', 'ďalší / predošlý model'],
+                  ['X', 'postaviť predo mňa'], ['Ľavá spúšť', 'ďalšia animácia'], ['Y', 'menu']];
+const help = makePanel(0.17, 0.15, 544, (g, w, h) => {
+  g.clearRect(0, 0, w, h);
+  roundRect(g, 0, 0, w, h, 24, 'rgba(20, 30, 50, 0.88)');
+  g.fillStyle = '#fff';
+  g.font = 'bold 34px sans-serif';
+  g.fillText(view.entry ? view.entry.name : 'Modely', 22, 46);
+  g.font = '26px sans-serif';
+  g.fillStyle = '#ffe08c';
+  let y = 84;
+  if (view.status) { g.fillText(view.status, 22, y); y += 34; }
+  if (view.content) {
+    const s = worldScale();
+    const pct = Math.round(view.zoom * 100);
+    g.fillText(`Výška ${fmt(view.size.y * s)} m · ${view.fit !== 1 ? 'prispôsobené, ' : ''}${pct === 100 ? 'skutočná veľkosť' : pct + ' %'}`, 22, y);
+    y += 34;
+    const anim = view.clips.length ? (view.clip >= 0 ? `animácia ${view.clip + 1}/${view.clips.length}: ${view.clips[view.clip].name}`
+                                                      : 'pokojová poloha') : 'bez animácií';
+    g.fillText(`${view.skinned ? 's kostrou' : view.parts.length + ' dielov'} · ${anim}`, 22, y);
+    y += 34;
+  }
+  y += 10;
+  g.font = '24px sans-serif';
+  for (const [btn, act] of CONTROLS) {
+    g.fillStyle = '#78c8ff';
+    g.fillText(btn, 22, y);
+    g.fillStyle = '#dde';
+    g.fillText(act, 210, y);
+    y += 31;
+  }
+  g.fillStyle = '#8aa';
+  g.textAlign = 'right';
+  g.fillText(`Model ${current + 1}/${models.length} · Obraz: ${rateText()}`, w - 22, h - 16);
+  g.textAlign = 'left';
+});
+help.mesh.position.set(0, 0.09, 0.05);
+help.mesh.rotation.x = -Math.PI / 4;
+
+// menu (Y)
+const MENU_ITEMS = [['Pokračovať', 'resume'], ['Postaviť predo mňa', 'place'], ['Skutočná veľkosť', 'real'], ['Koniec', 'quit']];
+const menu = { open: false, hover: -1 };
+menu.panel = makePanel(0.5, 0.5, 640, (g, w, h) => {
+  g.clearRect(0, 0, w, h);
+  roundRect(g, 0, 0, w, h, 30, 'rgba(20, 30, 50, 0.9)');
+  g.fillStyle = '#fff';
+  g.font = 'bold 48px sans-serif';
+  g.textAlign = 'center';
+  g.fillText('Menu', w / 2, 75);
+  MENU_ITEMS.forEach(([label], i) => {
+    const r = itemRect(i, w, h);
+    roundRect(g, r.x, r.y, r.w, r.h, 18, i === menu.hover ? '#3a8ee6' : 'rgba(255,255,255,0.12)');
+    g.fillStyle = '#fff';
+    g.font = '40px sans-serif';
+    g.fillText(label, w / 2, r.y + r.h / 2 + 14);
+  });
+  g.textAlign = 'left';
+});
+const itemRect = (i, w, h) => ({ x: w * 0.1, y: h * 0.2 + i * h * 0.19, w: w * 0.8, h: h * 0.15 });
+menu.panel.mesh.visible = false;
+scene.add(menu.panel.mesh);
+
+function openMenu() {
+  const head = camera.position;
+  const fwd = new V3(0, 0, -1).applyQuaternion(camera.quaternion).setY(0);
+  if (fwd.lengthSq() < 1e-6) fwd.set(0, 0, -1);
+  menu.panel.mesh.position.copy(head).addScaledVector(fwd.normalize(), 0.8);
+  menu.panel.mesh.position.y -= 0.1;
+  menu.panel.mesh.lookAt(head.x, menu.panel.mesh.position.y, head.z);
+  menu.panel.mesh.visible = true;
+  menu.open = true;
+}
+function closeMenu() {
+  menu.open = false;
+  menu.panel.mesh.visible = false;
+  laser.visible = false;
+}
+function menuAction(i) {
+  const action = MENU_ITEMS[i][1];
+  buzzRight(0.5, 40);
+  if (action === 'resume') closeMenu();
+  if (action === 'place') { placeInFront(); closeMenu(); }
+  if (action === 'real') { view.zoom = 1; applyScale(); }
+  if (action === 'quit') { closeMenu(); renderer.xr.getSession().end(); }
+}
+
+// ------------------------------------------------------------ ovládače
+const hands = [];
+const raycaster = new THREE.Raycaster();
+for (const i of [0, 1]) {
+  const controller = renderer.xr.getController(i);
+  const grip = renderer.xr.getControllerGrip(i);
+  const h = { controller, grip, gamepad: null, side: '' };
+  hands.push(h);
+  controller.addEventListener('connected', e => {
+    h.gamepad = e.data.gamepad;
+    h.side = e.data.handedness;
+    if (h.side === 'left') grip.add(help.mesh);
+  });
+  controller.addEventListener('disconnected', () => { h.gamepad = null; });
+  scene.add(controller, grip);
+}
+const handOf = side => hands.find(h => h.side === side && h.gamepad);
+const laser = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new V3(), new V3(0, 0, 1)]),   // lookAt mieri +z
+                             new THREE.LineBasicMaterial({ color: 0xccd9ff }));
+laser.visible = false;
+scene.add(laser);
+
+// tlačidlá: reaguje sa len na stlačenie, nie na držanie
+const prev = {};
+function pressed(name, b) {
+  const now = !!(b && (b.pressed || b.value > 0.7));
+  const was = prev[name];
+  prev[name] = now;
+  return now && !was;
+}
+function buzzRight(strength, ms) {
+  const h = handOf('right');
+  const act = h && h.gamepad.hapticActuators && h.gamepad.hapticActuators[0];
+  if (act && act.pulse) act.pulse(strength, ms);
+}
+function aimOf(h) {
+  const o = new V3().setFromMatrixPosition(h.controller.matrixWorld);
+  const d = new V3(0, 0, -1).transformDirection(h.controller.matrixWorld);
+  return { o, d };
+}
+const yawOf = obj => { const f = new V3(0, 0, -1).transformDirection(obj.matrixWorld); return Math.atan2(-f.x, -f.z); };
+const dz = v => (Math.abs(v) < DEAD ? 0 : (v - Math.sign(v) * DEAD) / (1 - DEAD));
+
+let grab = null;                     // pravý grip: model sa nesie s rukou
+function handleInput(dt) {
+  const right = handOf('right'), left = handOf('left');
+  if (left && pressed('y', left.gamepad.buttons[5])) menu.open ? closeMenu() : openMenu();
+  if (menu.open) { menuInput(right); return; }
+  if (left) {
+    if (pressed('x', left.gamepad.buttons[4])) { placeInFront(); buzzRight(0.3, 30); }
+    if (pressed('lt', left.gamepad.buttons[0]) && view.clips.length) {
+      playClip(view.clip + 1 >= view.clips.length ? -1 : view.clip + 1);   // za poslednou = pokojová poloha
+    }
+  }
+  if (!right) return;
+  const gp = right.gamepad;
+  if (pressed('a', gp.buttons[4])) showModel(current + 1);
+  if (pressed('b', gp.buttons[5])) showModel(current - 1);
+  if (pressed('rt', gp.buttons[0]) && view.content) {
+    if (view.apart === 'no') breakApart();
+    else if (view.apart === 'flying') startBack();
+  }
+  const turn = dz(gp.axes[2] || 0), size = dz(-(gp.axes[3] || 0));
+  if (turn) view.root.rotation.y -= turn * TURN_SPEED * dt;
+  if (size) {
+    view.zoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, view.zoom * Math.exp(size * ZOOM_SPEED * dt)));
+    if (Math.abs(view.zoom - 1) < 0.03) view.zoom = 1;   // skutočná veľkosť „zacvakne“
+    applyScale();
+  }
+  // nesenie: poloha a otočenie okolo zvislej osi sledujú ruku, po pustení stojí na podlahe
+  const held = gp.buttons[1].value > (grab ? 0.3 : 0.6);
+  const hp = new V3().setFromMatrixPosition(right.grip.matrixWorld);
+  if (held && !grab) {
+    grab = { offset: view.root.position.clone().sub(hp), yaw: yawOf(right.grip), rootYaw: view.root.rotation.y };
+    buzzRight(0.5, 50);
+  } else if (!held && grab) {
+    grab = null;
+    view.root.position.y = 0;
+    buzzRight(0.6, 80);
+  }
+  if (grab) {
+    const d = yawOf(right.grip) - grab.yaw;
+    view.root.position.copy(hp).add(grab.offset.clone().applyAxisAngle(new V3(0, 1, 0), d));
+    view.root.rotation.set(0, grab.rootYaw + d, 0);
+  }
+}
+
+function menuInput(right) {
+  let hover = -1;
+  laser.visible = false;
+  if (right) {
+    const { o, d } = aimOf(right);
+    raycaster.set(o, d);
+    raycaster.far = 5;
+    const hit = raycaster.intersectObject(menu.panel.mesh)[0];
+    if (hit) {
+      const { width: w, height: h } = menu.panel.canvas;
+      const x = hit.uv.x * w, y = (1 - hit.uv.y) * h;
+      hover = MENU_ITEMS.findIndex((_, i) => { const r = itemRect(i, w, h); return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h; });
+    }
+    laser.position.copy(o);
+    laser.lookAt(o.clone().add(d));
+    laser.scale.z = hit ? hit.distance : 3;
+    laser.visible = true;
+    if (hover >= 0 && (pressed('rt', right.gamepad.buttons[0]) || pressed('a', right.gamepad.buttons[4]))) menuAction(hover);
+  }
+  if (hover !== menu.hover) { menu.hover = hover; if (hover >= 0) buzzRight(0.2, 20); }
+  menu.panel.refresh(String(menu.hover));
+}
+
+// ------------------------------------------------------------ slučka
+const clock = new THREE.Clock();
+showModel(0);
+renderer.setAnimationLoop((time, frame) => {
+  countFrame(time);
+  const dt = Math.min(clock.getDelta(), 0.1);
+  if (renderer.xr.isPresenting) {
+    if (!view.placed && view.content && clock.elapsedTime - startedAt > START_WAIT && camera.position.lengthSq() > 0) {
+      placeInFront();
+    }
+    handleInput(dt);
+  }
+  if (view.mixer) view.mixer.update(dt);
+  updateParts(dt);
+  help.refresh(JSON.stringify([view.entry && view.entry.name, view.status, Math.round(view.zoom * 100), view.parts.length,
+                               view.clip, view.skinned, current, models.length, rateText()]));
+  renderer.render(scene, camera);
+});
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// pre testy bez headsetu
+window.modely = { view, models, showModel, placeInFront, breakApart, startBack, updateParts, playClip, help, menu,
+                  camera, scene, renderer, worldScale };
+</script>
+</body>
+</html>

@@ -2,14 +2,15 @@
 // Keď je internet, vždy sa najprv pýta GitHubu na novú verziu (no-cache = overí, či sa súbor zmenil)
 // a uloženú kópiu obnoví; keď GitHub do TIMEOUT ms neodpovie alebo internet nie je, použije uloženú.
 // Pri pridaní nového súboru ho dopíš do FILES a zvýš číslo v CACHE.
-const CACHE = 'webxr-hry-v1';
+const CACHE = 'webxr-hry-v2';
 const TIMEOUT = 4000;
 const FILES = [
   './', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png',
   'lib/three/three.module.js', 'lib/three/addons/loaders/GLTFLoader.js',
-  'lib/three/addons/utils/BufferGeometryUtils.js',
+  'lib/three/addons/utils/BufferGeometryUtils.js', 'lib/three/addons/environments/RoomEnvironment.js',
   'kocky/', 'hladanie/', 'portaly/', 'portaly/boss.glb',
   'plumber/', 'plumber/logic.js', 'plumber/levels.js',
+  'modely/', 'modely/boss.glb',
 ];
 
 const keyOf = url => { const u = new URL(url, self.location); return u.origin + u.pathname; };   // bez ?…

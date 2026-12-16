@@ -1,7 +1,7 @@
 {
   "name": "WebXR hry – zmiešaná realita",
   "short_name": "WebXR hry",
-  "description": "Kocky, Hľadanie v izbe, Portály a Plumber v zmiešanej realite pre Quest.",
+  "description": "Kocky, Hľadanie v izbe, Portály, Plumber a Modely v zmiešanej realite pre Quest.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
