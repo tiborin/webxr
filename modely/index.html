@@ -14,7 +14,8 @@
   (výber súboru z Questu; .glb je najlepší – .gltf len s vloženými dátami). Pridané súbory sa nikam
   neposielajú a nepamätajú sa (po zatvorení stránky treba pridať znova).
   Rozpad: každý objekt z Blendera je jeden diel; modely s kostrou (armatúra) sa nerozpadajú.
-  Model väčší ako SANE_MAX alebo menší ako SANE_MIN sa prispôsobí na FIT_SIZE (zle nastavené jednotky).
+  Model väčší ako SANE_MAX alebo menší ako SANE_MIN začne prispôsobený na FIT_SIZE (napr. celá scéna);
+  menu „Skutočná veľkosť“ ho dá 1 : 1 na mieste, kde stojí (pri veľkej scéne si potom v nej).
 -->
 <html lang="sk">
 <head>
@@ -37,7 +38,7 @@
 <body>
 <p><a href="../" style="color:#9cf">← späť na zoznam</a></p>
 <p>Modely: tvoje 3D modely v skutočnej veľkosti v izbe. Otvor v prehliadači v Queste a stlač tlačidlo dole.
-   <small>(verzia 3 – test girbes)</small></p>
+   <small>(verzia 3 – s Girbesom)</small></p>
 <p>Pridať vlastné modely z Questu (.glb): <input id="files" type="file" accept=".glb,.gltf" multiple></p>
 <p id="list"></p>
 <script type="module">
@@ -51,7 +52,7 @@ const VERSION = 'v3';
 const PLACE_DIST = 1.2;            // model stojí takto ďaleko pred tebou (+ polovica jeho hĺbky)
 const SANE_MIN = 0.05, SANE_MAX = 5;    // najdlhšia strana mimo tohto rozsahu = zlé jednotky (ako modely/settings.py)
 const FIT_SIZE = 1.0;              // … vtedy ju prispôsobíme na 1 m
-const ZOOM_MIN = 0.05, ZOOM_MAX = 10;
+const ZOOM_MIN = 0.005, ZOOM_MAX = 10;   // mierka voči skutočnej veľkosti (1 = 1 : 1)
 const TURN_SPEED = 1.6;            // rad/s pri plnej páčke
 const ZOOM_SPEED = 0.9;            // zväčšenie e^(0,9) za sekundu pri plnej páčke
 const SNAP_HOLD = 0.4;             // s – pri prechode cez 100 % sa veľkosť na chvíľu zastaví
@@ -197,7 +198,7 @@ async function showModel(i) {
   view.size.copy(size);
   const longest = Math.max(size.x, size.y, size.z);
   view.fit = longest > SANE_MAX || longest < SANE_MIN ? FIT_SIZE / Math.max(longest, 1e-6) : 1;
-  view.zoom = 1;
+  view.zoom = view.fit;             // veľký / malý model začne prispôsobený, 1 : 1 je v menu
   view.scaler.add(content);
   const r = Math.max(size.x, size.z) * 0.75;
   shadow.scale.set(r * 2, r * 2, 1);
@@ -227,8 +228,9 @@ function playClip(i) {
   if (i >= 0 && i < view.clips.length) view.mixer.clipAction(view.clips[i]).reset().play();
 }
 
-const applyScale = () => view.scaler.scale.setScalar(view.fit * view.zoom);
-const worldScale = () => view.fit * view.zoom;
+// view.zoom = mierka voči skutočnej veľkosti (1 = 1 : 1); view.fit = s akou mierkou model začal
+const applyScale = () => view.scaler.scale.setScalar(view.zoom);
+const worldScale = () => view.zoom;
 
 function placeInFront() {
   const head = camera.position;
@@ -385,8 +387,9 @@ const help = makePanel(0.17, 0.15, 544, (g, w, h) => {
   if (view.status) { g.fillText(view.status, 22, y); y += 34; }
   if (view.content) {
     const s = worldScale();
-    const pct = Math.round(view.zoom * 100);
-    g.fillText(`Výška ${fmt(view.size.y * s)} m · ${view.fit !== 1 ? 'prispôsobené, ' : ''}${pct === 100 ? 'skutočná veľkosť' : pct + ' %'}`, 22, y);
+    const pct = view.zoom * 100;
+    const pctText = pct < 10 ? pct.toFixed(1).replace('.', ',') : Math.round(pct);
+    g.fillText(`Výška ${fmt(view.size.y * s)} m · ${view.zoom === 1 ? 'skutočná veľkosť' : pctText + ' % skutočnej'}`, 22, y);
     y += 34;
     const anim = view.clips.length ? (view.clip >= 0 ? `animácia ${view.clip + 1}/${view.clips.length}: ${view.clips[view.clip].name}`
                                                       : 'pokojová poloha') : 'bez animácií';
@@ -585,7 +588,7 @@ renderer.setAnimationLoop((time, frame) => {
   }
   if (view.mixer) view.mixer.update(dt);
   updateParts(dt);
-  help.refresh(JSON.stringify([view.entry && view.entry.name, view.status, Math.round(view.zoom * 100), view.parts.length,
+  help.refresh(JSON.stringify([view.entry && view.entry.name, view.status, Math.round(view.zoom * 1000), view.parts.length,
                                view.clip, view.skinned, current, models.length, rateText()]));
   renderer.render(scene, camera);
 });
