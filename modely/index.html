@@ -37,7 +37,7 @@
 <body>
 <p><a href="../" style="color:#9cf">← späť na zoznam</a></p>
 <p>Modely: tvoje 3D modely v skutočnej veľkosti v izbe. Otvor v prehliadači v Queste a stlač tlačidlo dole.
-   <small>(verzia 2)</small></p>
+   <small>(verzia 3 – test girbes)</small></p>
 <p>Pridať vlastné modely z Questu (.glb): <input id="files" type="file" accept=".glb,.gltf" multiple></p>
 <p id="list"></p>
 <script type="module">
@@ -47,7 +47,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 const V3 = THREE.Vector3;
 
 // ------------------------------------------------------------ nastavenia
-const VERSION = 'v2';
+const VERSION = 'v3';
 const PLACE_DIST = 1.2;            // model stojí takto ďaleko pred tebou (+ polovica jeho hĺbky)
 const SANE_MIN = 0.05, SANE_MAX = 5;    // najdlhšia strana mimo tohto rozsahu = zlé jednotky (ako modely/settings.py)
 const FIT_SIZE = 1.0;              // … vtedy ju prispôsobíme na 1 m
@@ -125,7 +125,7 @@ const rand = (a, b) => a + Math.random() * (b - a);
 
 // ------------------------------------------------------------ zoznam modelov
 // položka: { name, url } (vstavaný) alebo { name, file } (pridaný zo stránky); gltf = načítaný
-const models = [{ name: 'Boss z Továrne', url: 'boss.glb' }];
+const models = [{ name: 'Boss z Továrne', url: 'boss.glb' }, { name: 'Girbes', url: 'girbes.glb' }];
 let current = 0;
 const loader = new GLTFLoader();
 const listEl = document.getElementById('list');
