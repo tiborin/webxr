@@ -1,0 +1,769 @@
+<!DOCTYPE html>
+<!-- KÓPIA: vyrobená z games\digital_twin\index.html skriptom make_webxr_copy.py – needituj tu, ale tam. -->
+<!--
+  Digital_Twin – projektové modely z AVEVA E3D (.rvm) v zmiešanej realite, ako maketa na podlahe
+  alebo v skutočnej veľkosti, po ktorej sa prechádzaš. Samostatný projekt games/digital_twin, beží len
+  z vlastného servera (server.py / start.bat, port 8444): zoznam berie z rvm.json (priečinok models\),
+  každý .rvm server prevedie na .glb (tools/rvmparser, bez vycentrovania – všetky RVM z projektu majú
+  spoločný nulový bod E3D, takže viac súborov do seba zapadne samo). Firemné dáta: nikdy na web.
+    ľavá páčka         chôdza tam, kam sa pozeráš (plynulo); ľavá spúšť drž = rýchlejšie
+    ľavý grip drž      ľavá páčka ↑↓ = hore / dole (podlažia, lávky)
+    pravá páčka ←→     otočenie o TURN_STEP,  ↑↓ plynulo zväčšiť / zmenšiť okolo miesta pod tebou
+                       (od štvrtiny makety po skutočnú veľkosť, tam sa zastaví)
+    pravá spúšť        čo to je: meno prvku z E3D + súradnice E / N / U bodu (prvok sa zvýrazní)
+    B                  skry vybraný prvok (napr. stenu, aby si videl dnu); menu: Vrátiť posledný / Zobraziť všetko
+    pravý grip         drž = model sa nesie s rukou (posun + otočenie)
+    X                  maketa pred teba
+    Y                  menu (Pokračovať / Súbory – pridať a odobrať za behu / Skryť vybraný prvok / Vrátiť posledný
+                       skrytý / Zobraziť všetko / Maketa predo mňa / Skutočná veľkosť / Zrušiť výber / Koniec)
+  Súradnice: glTF z rvmparsera má x = E, y = U (hore), z = −N; model = skupina `site` v metroch,
+  `world` (poloha, otočenie, mierka v izbe) ju nesie. Pohyb hýbe modelom, nie tebou.
+-->
+<html lang="sk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Digital_Twin – WebXR</title>
+  <link rel="manifest" href="../manifest.webmanifest">
+  <link rel="icon" href="../icon-192.png">
+  <script>if ('serviceWorker' in navigator) navigator.serviceWorker.register('../sw.js', { scope: '../' }).catch(() => {});</script>
+  <style>body { margin: 0; background: #222; color: #eee; font-family: sans-serif; }
+         p { padding: 0 1em; margin: 1em 0; }
+         label { display: block; padding: 0.3em 1.5em; font-size: 18px; }
+         #local { font-size: 18px; margin-top: 0.5em; }
+         #info { color: #9cf; }</style>
+  <script type="importmap">
+    { "imports": {
+        "three": "../lib/three/three.module.js",
+        "three/addons/": "../lib/three/addons/" } }
+  </script>
+</head>
+<body>
+<p><a href="../" style="color:#9cf">← späť na zoznam</a></p>
+<p>Digital_Twin: projekt z E3D v skutočnej veľkosti. Vyber súbory a stlač tlačidlo dole.
+   <small>(verzia 7)</small></p>
+<div id="files"></div>
+<p id="info">Hľadám súbory .rvm na počítači…</p>
+<p>Modely uložené v Queste (.glb z <code>digital_twin\cache</code>, priečinok <i>Download/Digital_Twin</i>):
+   <label style="display:inline; padding:0"><input type="file" id="local" multiple></label></p>
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+const V3 = THREE.Vector3;
+
+// ------------------------------------------------------------ nastavenia
+const VERSION = 'v7';
+const PC_DIR = 'models/', PC_LIST = 'rvm.json';        // server.py v tomto priečinku
+const MAKETA_SIZE = 1.5;           // m – najdlhšia strana makety
+const PLACE_DIST = 0.6;            // m – maketa stojí takto ďaleko pred tebou (+ polovica jej hĺbky)
+const MOVE_SPEED = 1.6;            // m/s pri plnej páčke
+const RUN_FACTOR = 4;              // ľavá spúšť drž = toľkokrát rýchlejšie
+const LIFT_SPEED = 2.0;            // m/s hore / dole
+const TURN_STEP = Math.PI / 6;     // otočenie o 30°
+const ZOOM_SPEED = 1.5;            // zväčšenie e^(1,5) za sekundu pri plnej páčke (maketa → 1 : 1 asi za 3,5 s)
+const ZOOM_MIN_FACTOR = 0.25;      // najmenšia mierka = štvrtina makety
+const DEAD = 0.2;                  // mŕtva zóna páčky
+const PICK_FAR = 1000;             // m – ako ďaleko siaha „čo to je“
+const LASER_LEN = 4;               // m – lúč, keď nič neukazuje
+const START_WAIT = 0.6;            // s po štarte – počkaj na polohu hlavy
+
+// ------------------------------------------------------------ renderer, scéna
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+document.body.appendChild(renderer.domElement);
+
+// frekvencia obrazu: prehliadač v Queste inak beží na 72 Hz; pýtame si TARGET_HZ a fps meriame každú sekundu
+const TARGET_HZ = 90;
+const perf = { fps: 0, frames: 0, since: 0 };
+function requestRate(session) {
+  const rates = session.supportedFrameRates;
+  if (!rates || !session.updateTargetFrameRate) return;
+  const ok = [...rates].filter(r => r <= TARGET_HZ);
+  if (ok.length) session.updateTargetFrameRate(Math.max(...ok)).catch(() => {});
+}
+function countFrame(time) {
+  perf.frames++;
+  if (time - perf.since >= 1000) {
+    perf.fps = perf.since ? Math.round(perf.frames * 1000 / (time - perf.since)) : 0;
+    perf.frames = 0;
+    perf.since = time;
+  }
+}
+const rateText = () => {
+  const s = renderer.xr.getSession();
+  return `${s && s.frameRate ? Math.round(s.frameRate) + ' Hz · ' : ''}${perf.fps} fps`;
+};
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.01, 2000);
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environmentIntensity = 0.8;
+scene.add(new THREE.HemisphereLight(0xffffff, 0x555566, 1.2));
+const sun = new THREE.DirectionalLight(0xffffff, 1.6);
+sun.position.set(1.5, 4, 2);
+scene.add(sun);
+
+// world (v izbe: poloha, otočenie, mierka) → site (súradnice E3D v metroch)
+const world = new THREE.Group(), site = new THREE.Group();
+world.add(site);
+world.visible = false;
+scene.add(world);
+const state = { status: 'Vyber súbory a stlač START.', loaded: [], box: new THREE.Box3(), placed: false,
+                pick: null, scale: 1, maketaScale: 1 };
+
+// ------------------------------------------------------------ súbory z počítača
+const filesEl = document.getElementById('files'), infoEl = document.getElementById('info');
+let rvmFiles = [];
+async function fetchList() {
+  const r = await fetch(PC_LIST, { cache: 'no-store' });
+  const list = r.ok ? await r.json() : null;
+  if (!list || !Array.isArray(list.files)) throw new Error('bez zoznamu');
+  rvmFiles = list.files;
+  return list;
+}
+fetchList()
+  .then(list => {
+    if (!rvmFiles.length) { infoEl.textContent = `V priečinku ${list.folder} nie je žiadny .rvm.`; return; }
+    infoEl.textContent = `Priečinok ${list.folder} · .rvm sa pri prvom otvorení prevedie na počítači · ` +
+                         'ďalšie súbory sa dajú pridať aj v headsete (Y → Súbory).';
+    for (const f of rvmFiles) {
+      const label = document.createElement('label');
+      label.innerHTML = `<input type="checkbox" checked> ${f}`;
+      label.firstChild.value = f;
+      filesEl.appendChild(label);
+    }
+  })
+  .catch(() => {
+    // bez servera (GitHub Pages, offline): len modely uložené v Queste
+    infoEl.textContent = 'Bez počítača: vyber modely .glb uložené v Queste (priečinok Download/Digital_Twin) tlačidlom nižšie ' +
+                         'a stlač START. Modely .rvm prevedie na .glb Digital_Twin na počítači (digital_twin\\start.bat).';
+  });
+// .glb vybrané zo Questu (spojené modely z digital_twin\cache): drží ich prehliadač len počas tejto stránky
+const localFiles = new Map();              // meno súboru → File
+const allFiles = () => rvmFiles.concat([...localFiles.keys()]);
+// PROJEKT-A namiesto PROJEKT-A.rvm; súbor zo Questu bez podpisu z cache (-1a2b3c4d) a so značkou Quest
+const fileLabel = f => (localFiles.has(f) ? f.replace(/(-[0-9a-f]{8})?\.glb$/i, '') + ' · Quest' : f.replace(/\.rvm$/i, ''));
+document.getElementById('local').addEventListener('change', e => {
+  // bez accept=".glb": Android pozná .glb zle a súbory by v okne výberu skryl – prípona sa kontroluje tu
+  const skipped = [];
+  for (const file of e.target.files) {
+    if (!/\.glb$/i.test(file.name)) { skipped.push(file.name); continue; }
+    if (localFiles.has(file.name)) { localFiles.set(file.name, file); continue; }
+    localFiles.set(file.name, file);
+    const label = document.createElement('label');
+    label.innerHTML = '<input type="checkbox" checked> ';
+    label.append(fileLabel(file.name));
+    label.firstChild.value = file.name;
+    filesEl.appendChild(label);
+  }
+  e.target.value = '';
+  if (skipped.length) infoEl.textContent = `Vynechané (nie sú .glb): ${skipped.join(', ')}`;
+});
+const chosenFiles = () => [...filesEl.querySelectorAll('input:checked')].map(i => i.value);
+
+// Súbory sa dajú pridávať a odoberať aj za behu (menu Súbory). Všetky ležia v `site` v súradniciach E3D,
+// takže pridaný súbor si sadne na svoje miesto a umiestnenie modelu (world) sa nemení.
+const loader = new GLTFLoader();
+const fileRoots = new Map();               // meno súboru → gltf.scene
+state.busy = '';                           // práve sa načítava (naraz jeden)
+function updateBox() {                     // obal všetkých súborov v súradniciach E3D (nezávisle od world)
+  site.updateMatrixWorld(true);
+  const inv = site.matrixWorld.clone().invert(), m = new THREE.Matrix4(), b = new THREE.Box3();
+  state.box.makeEmpty();
+  site.traverse(o => {
+    if (!(o.isMesh || o.isLine)) return;
+    if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
+    state.box.union(b.copy(o.geometry.boundingBox).applyMatrix4(m.multiplyMatrices(inv, o.matrixWorld)));
+  });
+  const names = [...fileRoots.keys()];
+  state.loaded = allFiles().filter(f => fileRoots.has(f)).concat(names.filter(f => !allFiles().includes(f)));
+}
+async function addFile(name) {
+  if (fileRoots.has(name) || state.busy) return;
+  state.busy = name;
+  state.status = `Načítavam ${name}…`;
+  try {
+    const local = localFiles.get(name);
+    const gltf = local ? await loader.parseAsync(await local.arrayBuffer(), '')
+                       : await loader.loadAsync(PC_DIR + encodeURIComponent(name));
+    gltf.scene.userData.file = name;
+    site.add(gltf.scene);
+    fileRoots.set(name, gltf.scene);
+    state.status = '';
+  } catch (e) {
+    state.status = `${name}: nedá sa načítať (${e.message || e})`;
+  } finally {
+    state.busy = '';
+    updateBox();
+  }
+}
+function removeFile(name) {
+  const root = fileRoots.get(name);
+  if (!root) return;
+  if (state.pick && state.pick.file === name) clearPick();
+  site.remove(root);
+  fileRoots.delete(name);
+  for (let i = hiddenStack.length - 1; i >= 0; i--) if (hiddenStack[i].file === name) hiddenStack.splice(i, 1);
+  root.traverse(o => {                     // uvoľni pamäť v Queste (geometria + materiály súboru)
+    if (o.geometry) o.geometry.dispose();
+    for (const m of o.material ? [].concat(o.material) : []) if (m !== highlight) m.dispose();
+  });
+  updateBox();
+  state.status = state.loaded.length ? '' : 'Žiadny súbor – pridaj ho v menu (Y → Súbory).';
+}
+async function loadSite(names) {           // presne tieto súbory: chýbajúce pridá, ostatné odoberie
+  for (const n of [...fileRoots.keys()]) if (!names.includes(n)) removeFile(n);
+  for (const n of names) await addFile(n);
+  if (!state.loaded.length && !state.status) state.status = 'Žiadny súbor – pridaj ho v menu (Y → Súbory).';
+}
+
+// ------------------------------------------------------------ maketa / skutočná veľkosť
+const headFloor = () => new V3(camera.position.x, 0, camera.position.z);
+function headYaw() {
+  const f = new V3(0, 0, -1).applyQuaternion(camera.quaternion);
+  return Math.atan2(-f.x, -f.z);
+}
+function placeMaketa() {
+  if (state.box.isEmpty()) return;
+  const size = state.box.getSize(new V3()), center = state.box.getCenter(new V3());
+  const s = MAKETA_SIZE / Math.max(size.x, size.z, 1e-6);
+  const yaw = headYaw();
+  const fwd = new V3(-Math.sin(yaw), 0, -Math.cos(yaw));
+  world.scale.setScalar(s);
+  world.rotation.set(0, yaw, 0);               // sever (−z) od teba preč
+  world.position.set(0, 0, 0);
+  world.updateMatrixWorld(true);
+  // stred spodku modelu na podlahu pred teba
+  const bottom = world.localToWorld(new V3(center.x, state.box.min.y, center.z));
+  const target = headFloor().addScaledVector(fwd, PLACE_DIST + size.z * s / 2);
+  world.position.sub(bottom).add(target);
+  state.scale = s;
+  state.maketaScale = s;
+  state.placed = true;
+  world.visible = true;
+}
+// mierka okolo bodu na podlahe pod tebou: miesto makety, nad ktorým stojíš, ostane pod tebou
+function setScaleAtHead(s) {
+  const pivot = headFloor();
+  const local = world.worldToLocal(pivot.clone());
+  world.scale.setScalar(s);
+  world.updateMatrixWorld(true);
+  const moved = world.localToWorld(local.clone());
+  world.position.add(pivot.sub(moved));
+  state.scale = s;
+}
+
+// ------------------------------------------------------------ čo to je (výber prvku)
+const raycaster = new THREE.Raycaster();
+// polygonOffset: zvýraznenie leží presne na prvku, posunie sa pred neho, aby neblikalo
+const highlight = new THREE.MeshStandardMaterial({ color: 0xffe14d, emissive: 0x806000, roughness: 0.5,
+                                                  polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+const marker = new THREE.Mesh(new THREE.SphereGeometry(0.012, 16, 12),
+                              new THREE.MeshBasicMaterial({ color: 0xff3355, depthTest: false }));
+marker.renderOrder = 20;
+marker.visible = false;
+scene.add(marker);
+
+// Spojený model (server.py → merge.py): jeden uzol na materiál, prvok z E3D sa hľadá podľa trojuholníka:
+// mesh.userData.twinRanges = [prvý, počet, index_mena, ...], mená v userData.twinElements koreňa súboru.
+// Nespojený model (starší súbor): prvok = najbližší predok s menom z E3D (GLTFLoader ho drží v userData.name).
+function fileRoot(obj) {
+  for (let o = obj; o && o !== site; o = o.parent) if (o.userData.file) return o;
+  return null;
+}
+function elementIndex(ranges, tri) {               // binárne hľadanie v [prvý, počet, index_mena, ...]
+  let lo = 0, hi = ranges.length / 3 - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1, first = ranges[mid * 3];
+    if (tri < first) hi = mid - 1;
+    else if (tri >= first + ranges[mid * 3 + 1]) lo = mid + 1;
+    else return ranges[mid * 3 + 2];
+  }
+  return -1;
+}
+// žlté zvýraznenie prvku = kópia jeho trojuholníkov zo všetkých spojených sietí súboru, nakreslená navrch
+function highlightMesh(root, elem) {
+  const pos = [];
+  root.traverse(o => {
+    const r = o.isMesh && o.userData.twinRanges;
+    if (!r) return;
+    const src = o.geometry.attributes.position, index = o.geometry.index;
+    for (let k = 0; k < r.length; k += 3) {
+      if (r[k + 2] !== elem) continue;
+      for (let t = r[k] * 3, end = (r[k] + r[k + 1]) * 3; t < end; t++) {
+        const v = index ? index.getX(t) : t;
+        pos.push(src.getX(v), src.getY(v), src.getZ(v));
+      }
+    }
+  });
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.computeVertexNormals();
+  const mesh = new THREE.Mesh(geo, highlight);
+  mesh.raycast = () => {};                          // lúč ide cez zvýraznenie na skutočný model
+  return mesh;
+}
+function elementOf(obj) {
+  for (let o = obj; o && o !== site; o = o.parent) {
+    if (o.userData.name && o.userData.name.startsWith('/')) return o;
+  }
+  return obj;
+}
+function clearPick() {
+  if (!state.pick) return;
+  const p = state.pick;
+  if (p.overlay) { p.overlay.parent.remove(p.overlay); p.overlay.geometry.dispose(); }
+  if (p.element) p.element.traverse(o => { if (o.isMesh && o.userData.realMaterial) { o.material = o.userData.realMaterial; delete o.userData.realMaterial; } });
+  state.pick = null;
+  marker.visible = false;
+}
+function pickAt(origin, dir) {
+  raycaster.set(origin, dir);
+  raycaster.far = PICK_FAR;
+  const hit = raycaster.intersectObject(site, true).find(h => h.object.isMesh);
+  clearPick();
+  if (!hit) return null;
+  const root = fileRoot(hit.object);
+  const p = site.worldToLocal(hit.point.clone());        // súradnice E3D
+  const pick = { file: root ? root.userData.file : '', e: p.x, n: -p.z, u: p.y, dist: hit.distance };
+  const ranges = hit.object.userData.twinRanges;
+  if (ranges && root && root.userData.twinElements) {
+    const elem = elementIndex(ranges, hit.faceIndex);
+    pick.name = elem >= 0 ? root.userData.twinElements[elem] || '(bez mena)' : '(bez mena)';
+    pick.root = root;
+    pick.elem = elem;
+    if (elem >= 0) {
+      pick.overlay = highlightMesh(root, elem);
+      hit.object.parent.add(pick.overlay);          // ten istý rodič = tie isté súradnice
+    }
+  } else {
+    pick.element = elementOf(hit.object);
+    pick.element.traverse(o => { if (o.isMesh) { o.userData.realMaterial = o.material; o.material = highlight; } });
+    pick.name = pick.element.userData.name || pick.element.name || '(bez mena)';
+  }
+  state.pick = pick;
+  marker.position.copy(hit.point);
+  marker.scale.setScalar(Math.max(0.5, hit.distance * 0.6));
+  marker.visible = true;
+  return hit;
+}
+
+// ------------------------------------------------------------ skrývanie prvkov
+// Spojený model: trojuholníky prvku sa v indexe zmenia na nulové (všetky tri rohy = jeden vrchol) – nekreslia sa
+// a lúč ich netrafí; pôvodný index ostane v userData.origIndex, odkiaľ sa vrátia. Na GPU ide len zmenený úsek.
+// Nespojený (starší) súbor: prvok = objekt, stačí visible.
+const hiddenStack = [];                    // { file, root, elem, name } alebo { file, object, name }, posledný navrchu
+function setElementHidden(root, elem, hide) {
+  root.traverse(o => {
+    const r = o.isMesh && o.userData.twinRanges;
+    if (!r) return;
+    const index = o.geometry.index;
+    if (!o.userData.origIndex) o.userData.origIndex = index.array.slice();
+    const orig = o.userData.origIndex;
+    let changed = false;
+    for (let k = 0; k < r.length; k += 3) {
+      if (r[k + 2] !== elem) continue;
+      const start = r[k] * 3, count = r[k + 1] * 3;
+      if (hide) index.array.fill(orig[start], start, start + count);
+      else index.array.set(orig.subarray(start, start + count), start);
+      index.addUpdateRange(start, count);
+      changed = true;
+    }
+    if (changed) index.needsUpdate = true;
+  });
+}
+function hidePick() {
+  const p = state.pick;
+  if (!p) return false;
+  clearPick();                             // najprv preč zvýraznenie (a pri staršom súbore vráť materiál)
+  if (p.root && p.elem >= 0) {
+    setElementHidden(p.root, p.elem, true);
+    hiddenStack.push({ file: p.file, root: p.root, elem: p.elem, name: p.name });
+  } else if (p.element) {
+    p.element.visible = false;
+    hiddenStack.push({ file: p.file, object: p.element, name: p.name });
+  } else return false;
+  state.status = `Skryté: ${p.name}`;
+  return true;
+}
+function unhide(entry) {
+  if (entry.object) entry.object.visible = true;
+  else setElementHidden(entry.root, entry.elem, false);
+}
+function unhideLast() {
+  const entry = hiddenStack.pop();
+  if (!entry) return;
+  unhide(entry);
+  state.status = `Vrátené: ${entry.name}`;
+}
+function showAll() {
+  while (hiddenStack.length) unhide(hiddenStack.pop());
+  state.status = '';
+}
+
+// ------------------------------------------------------------ panely
+function makePanel(width, height, pxWidth, draw) {
+  const canvas = document.createElement('canvas');
+  canvas.width = pxWidth;
+  canvas.height = Math.round(pxWidth * height / width);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(width, height),
+                              new THREE.MeshBasicMaterial({ map: texture, transparent: true, depthTest: false }));
+  mesh.renderOrder = 10;
+  const panel = { mesh, canvas, key: null,
+    refresh(key) {
+      if (key === panel.key) return;
+      panel.key = key;
+      draw(canvas.getContext('2d'), canvas.width, canvas.height);
+      texture.needsUpdate = true;
+    } };
+  return panel;
+}
+function roundRect(g, x, y, w, h, r, fill) {
+  g.fillStyle = fill;
+  g.beginPath();
+  g.roundRect(x, y, w, h, r);
+  g.fill();
+}
+// text, ktorý sa nezmestí, sa zmenší (dlhé mená z E3D)
+function fitText(g, text, x, y, maxW, px, weight = '') {
+  let size = px;
+  do { g.font = `${weight} ${size}px sans-serif`; size -= 1; } while (g.measureText(text).width > maxW && size > 12);
+  g.fillText(text, x, y);
+}
+const num = v => v.toFixed(2).replace('.', ',');
+const scaleText = () => (Math.abs(state.scale - 1) < 1e-6 ? 'skutočná veľkosť' : `maketa 1 : ${Math.round(1 / state.scale)}`);
+
+const CONTROLS = [['Ľavá páčka', 'chôdza (spúšť = rýchlo)'], ['Ľavý grip + páčka', '↑↓ hore / dole'],
+                  ['Pravá páčka', '←→ otočiť, ↑↓ veľkosť'],
+                  ['Pravá spúšť', 'čo to je'], ['B', 'skryť vybraný prvok'], ['Pravý grip', 'niesť model'], ['X', 'maketa predo mňa'], ['Y', 'menu']];
+const help = makePanel(0.19, 0.18, 608, (g, w, h) => {
+  g.clearRect(0, 0, w, h);
+  roundRect(g, 0, 0, w, h, 24, 'rgba(20, 30, 50, 0.88)');
+  g.fillStyle = '#fff';
+  fitText(g, state.loaded.length ? state.loaded.map(fileLabel).join(' + ') : 'Digital_Twin', 22, 46, w - 44, 32, 'bold');
+  let y = 84;
+  g.fillStyle = '#ffe08c';
+  if (state.status) { fitText(g, state.status, 22, y, w - 44, 26); y += 34; }
+  if (state.loaded.length) { fitText(g, scaleText(), 22, y, w - 44, 26); y += 34; }
+  if (state.pick) {
+    const p = state.pick;
+    g.fillStyle = '#9fe3a0';
+    fitText(g, p.name, 22, y, w - 44, 28, 'bold'); y += 32;
+    g.fillStyle = '#cde';
+    fitText(g, `E ${num(p.e)}   N ${num(p.n)}   U ${num(p.u)} m`, 22, y, w - 44, 24); y += 28;
+    fitText(g, `${fileLabel(p.file)} · ${num(p.dist / state.scale)} m odo mňa`, 22, y, w - 44, 20); y += 30;
+  } else y += 10;
+  g.font = '22px sans-serif';
+  for (const [btn, act] of CONTROLS) {
+    g.fillStyle = '#78c8ff';
+    g.fillText(btn, 22, y);
+    g.fillStyle = '#dde';
+    g.fillText(act, 230, y);
+    y += 28;
+  }
+  g.fillStyle = '#8aa';
+  g.textAlign = 'right';
+  g.fillText(`Obraz: ${rateText()}`, w - 22, h - 14);
+  g.textAlign = 'left';
+});
+help.mesh.position.set(0, 0.1, 0.05);
+help.mesh.rotation.x = -Math.PI / 4;
+
+// menu (Y): hlavná stránka a stránka Súbory (zaškrtnutý = načítaný; klik pridá / odoberie)
+// položky na skrývanie a Zrušiť výber sú len vtedy, keď majú zmysel
+function mainItems() {
+  const items = [['Pokračovať', 'resume'], ['Súbory', 'files']];
+  if (state.pick) items.push(['Skryť vybraný prvok', 'hide']);
+  if (hiddenStack.length) items.push(['Vrátiť posledný skrytý', 'unhide'], [`Zobraziť všetko (${hiddenStack.length})`, 'showall']);
+  items.push(['Maketa predo mňa', 'maketa'], ['Skutočná veľkosť', 'real']);
+  if (state.pick) items.push(['Zrušiť výber', 'unpick']);
+  items.push(['Koniec', 'quit']);
+  return items;
+}
+const menu = { open: false, hover: -1, page: 'main' };
+function menuItems() {
+  if (menu.page === 'main') return mainItems();
+  return allFiles().map(f => [fileLabel(f), 'file:' + f]).concat([['Späť', 'back']]);
+}
+menu.panel = makePanel(0.5, 0.7, 640, (g, w, h) => {
+  g.clearRect(0, 0, w, h);
+  roundRect(g, 0, 0, w, h, 30, 'rgba(20, 30, 50, 0.9)');
+  g.fillStyle = '#fff';
+  g.font = 'bold 46px sans-serif';
+  g.textAlign = 'center';
+  g.fillText(menu.page === 'main' ? 'Menu' : 'Súbory', w / 2, 70);
+  const items = menuItems();
+  items.forEach(([label, action], i) => {
+    const r = itemRect(i, items.length, w, h);
+    roundRect(g, r.x, r.y, r.w, r.h, 18, i === menu.hover ? '#3a8ee6' : 'rgba(255,255,255,0.12)');
+    g.fillStyle = '#fff';
+    const px = Math.min(38, r.h * 0.5);
+    if (action.startsWith('file:')) {      // políčko + meno
+      const f = action.slice(5), box = r.h * 0.5, bx = r.x + 24, by = r.y + (r.h - box) / 2;
+      g.strokeStyle = '#fff';
+      g.lineWidth = 4;
+      g.strokeRect(bx, by, box, box);
+      if (state.busy === f) {
+        g.font = `bold ${px}px sans-serif`;
+        g.fillText('…', bx + box / 2, by + box * 0.75);
+      } else if (fileRoots.has(f)) {
+        g.beginPath();
+        g.moveTo(bx + box * 0.2, by + box * 0.55);
+        g.lineTo(bx + box * 0.42, by + box * 0.78);
+        g.lineTo(bx + box * 0.82, by + box * 0.22);
+        g.lineWidth = 6;
+        g.stroke();
+      }
+      g.textAlign = 'left';
+      fitText(g, label, bx + box + 20, r.y + r.h / 2 + px * 0.35, r.x + r.w - bx - box - 36, px);
+      g.textAlign = 'center';
+    } else {
+      g.font = `${px}px sans-serif`;
+      g.fillText(label, w / 2, r.y + r.h / 2 + px * 0.35);
+    }
+  });
+  g.textAlign = 'left';
+});
+// tlačidlá sa zmestia pod nadpis bez ohľadu na ich počet
+const itemRect = (i, n, w, h) => {
+  const step = Math.min(0.16, 0.8 / Math.max(n, 1)) * h;
+  return { x: w * 0.1, y: h * 0.16 + i * step, w: w * 0.8, h: step * 0.82 };
+};
+menu.panel.mesh.visible = false;
+scene.add(menu.panel.mesh);
+
+function openMenu() {
+  const head = camera.position;
+  const fwd = new V3(0, 0, -1).applyQuaternion(camera.quaternion).setY(0);
+  if (fwd.lengthSq() < 1e-6) fwd.set(0, 0, -1);
+  menu.panel.mesh.position.copy(head).addScaledVector(fwd.normalize(), 0.8);
+  menu.panel.mesh.position.y -= 0.1;
+  menu.panel.mesh.lookAt(head.x, menu.panel.mesh.position.y, head.z);
+  menu.panel.mesh.visible = true;
+  menu.open = true;
+  menu.page = 'main';
+}
+function closeMenu() {
+  menu.open = false;
+  menu.panel.mesh.visible = false;
+}
+function menuAction(i) {
+  const item = menuItems()[i];
+  if (!item) return;
+  const action = item[1];
+  buzzRight(0.5, 40);
+  if (action === 'files') { menu.page = 'files'; fetchList().catch(() => {}); }   // nové .rvm v priečinku sa ukážu
+  if (action === 'back') menu.page = 'main';
+  if (action.startsWith('file:')) {
+    const f = action.slice(5);
+    if (state.busy) buzzRight(1, 120);                    // ešte sa načítava iný súbor
+    else if (fileRoots.has(f)) removeFile(f);
+    else addFile(f);
+  }
+  if (action === 'resume') closeMenu();
+  if (action === 'maketa') { placeMaketa(); closeMenu(); }
+  if (action === 'real') { setScaleAtHead(1); closeMenu(); }
+  if (action === 'unpick') { clearPick(); closeMenu(); }
+  if (action === 'hide') { hidePick(); closeMenu(); }
+  if (action === 'unhide') unhideLast();                      // menu ostane otvorené – dá sa vracať ďalej
+  if (action === 'showall') { showAll(); closeMenu(); }
+  if (action === 'quit') { closeMenu(); renderer.xr.getSession().end(); }
+}
+
+// ------------------------------------------------------------ ovládače
+const hands = [];
+for (const i of [0, 1]) {
+  const controller = renderer.xr.getController(i);
+  const grip = renderer.xr.getControllerGrip(i);
+  const h = { controller, grip, gamepad: null, side: '' };
+  hands.push(h);
+  controller.addEventListener('connected', e => {
+    h.gamepad = e.data.gamepad;
+    h.side = e.data.handedness;
+    if (h.side === 'left') grip.add(help.mesh);
+  });
+  controller.addEventListener('disconnected', () => { h.gamepad = null; });
+  scene.add(controller, grip);
+}
+const handOf = side => hands.find(h => h.side === side && h.gamepad);
+const laser = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new V3(), new V3(0, 0, 1)]),   // lookAt mieri +z
+                             new THREE.LineBasicMaterial({ color: 0xccd9ff }));
+laser.visible = false;
+scene.add(laser);
+
+const prev = {};
+function pressed(name, b) {
+  const now = !!(b && (b.pressed || b.value > 0.7));
+  const was = prev[name];
+  prev[name] = now;
+  return now && !was;
+}
+function buzzRight(strength, ms) {
+  const h = handOf('right');
+  const act = h && h.gamepad.hapticActuators && h.gamepad.hapticActuators[0];
+  if (act && act.pulse) act.pulse(strength, ms);
+}
+function aimOf(h) {
+  const o = new V3().setFromMatrixPosition(h.controller.matrixWorld);
+  const d = new V3(0, 0, -1).transformDirection(h.controller.matrixWorld);
+  return { o, d };
+}
+const yawOf = obj => { const f = new V3(0, 0, -1).transformDirection(obj.matrixWorld); return Math.atan2(-f.x, -f.z); };
+const dz = v => (Math.abs(v) < DEAD ? 0 : (v - Math.sign(v) * DEAD) / (1 - DEAD));
+function showLaser(o, d, len) {
+  laser.position.copy(o);
+  laser.lookAt(o.clone().add(d));
+  laser.scale.z = len;
+  laser.visible = true;
+}
+
+// otočenie sveta okolo tvojej hlavy (ty sa „otočíš“, model sa otočí opačne)
+function turnAroundHead(angle) {
+  const pivot = headFloor();
+  world.position.sub(pivot).applyAxisAngle(new V3(0, 1, 0), angle).add(pivot);
+  world.rotation.y += angle;
+}
+
+let grab = null;                     // pravý grip: model sa nesie s rukou
+let turned = false;                  // otočenie páčkou: raz na jedno vychýlenie
+function handleInput(dt) {
+  const right = handOf('right'), left = handOf('left');
+  if (left && pressed('y', left.gamepad.buttons[5])) menu.open ? closeMenu() : openMenu();
+  if (menu.open) { menuInput(right); return; }
+  laser.visible = false;
+  if (left) {
+    const gp = left.gamepad;
+    if (pressed('x', gp.buttons[4])) { placeMaketa(); buzzRight(0.3, 30); }
+    const sx = dz(gp.axes[2] || 0), sy = dz(gp.axes[3] || 0);
+    const speed = MOVE_SPEED * (gp.buttons[0].value > 0.5 ? RUN_FACTOR : 1) * dt;
+    if (gp.buttons[1].value > 0.5) {
+      // grip: hore / dole (páčka hore = ideš hore = model dole)
+      if (sy) world.position.y += sy * LIFT_SPEED * (gp.buttons[0].value > 0.5 ? RUN_FACTOR : 1) * dt;
+    } else if (sx || sy) {
+      // chôdza: smer pohľadu po vodorovnej rovine; model sa posúva opačne
+      const yaw = headYaw();
+      const fwd = new V3(-Math.sin(yaw), 0, -Math.cos(yaw)), rightDir = new V3(Math.cos(yaw), 0, -Math.sin(yaw));
+      world.position.addScaledVector(fwd, sy * speed).addScaledVector(rightDir, -sx * speed);
+    }
+  }
+  if (!right) return;
+  const gp = right.gamepad;
+  const tx = dz(gp.axes[2] || 0), ty = dz(gp.axes[3] || 0);
+  if (Math.abs(tx) > 0.6 && !turned) { turnAroundHead(tx > 0 ? -TURN_STEP : TURN_STEP); turned = true; buzzRight(0.2, 20); }
+  if (Math.abs(tx) < 0.3) turned = false;
+  if (ty && world.visible) {
+    // veľkosť okolo bodu na podlahe pod tebou; pri skutočnej veľkosti sa zastaví
+    const lo = state.maketaScale * ZOOM_MIN_FACTOR;
+    const s = Math.min(1, Math.max(lo, state.scale * Math.exp(-ty * ZOOM_SPEED * dt)));
+    if (s !== state.scale) {
+      if (s === 1) buzzRight(0.5, 60);
+      setScaleAtHead(s);
+    }
+  }
+  // čo to je
+  const { o, d } = aimOf(right);
+  if (pressed('rt', gp.buttons[0]) && world.visible) {
+    const hit = pickAt(o, d);
+    buzzRight(hit ? 0.5 : 0.15, hit ? 40 : 20);
+  }
+  if (pressed('b', gp.buttons[5])) { const ok = hidePick(); buzzRight(ok ? 0.6 : 0.15, ok ? 50 : 20); }   // B = skry vybraný
+  showLaser(o, d, state.pick && marker.visible ? o.distanceTo(marker.position) : LASER_LEN);
+  // nesenie: poloha a otočenie okolo zvislej osi sledujú ruku
+  const held = gp.buttons[1].value > (grab ? 0.3 : 0.6);
+  const hp = new V3().setFromMatrixPosition(right.grip.matrixWorld);
+  if (held && !grab) {
+    grab = { offset: world.position.clone().sub(hp), yaw: yawOf(right.grip), rootYaw: world.rotation.y };
+    buzzRight(0.5, 50);
+  } else if (!held && grab) {
+    grab = null;
+    buzzRight(0.6, 80);
+  }
+  if (grab) {
+    const a = yawOf(right.grip) - grab.yaw;
+    world.position.copy(hp).add(grab.offset.clone().applyAxisAngle(new V3(0, 1, 0), a));
+    world.rotation.y = grab.rootYaw + a;
+  }
+}
+
+function menuInput(right) {
+  let hover = -1;
+  laser.visible = false;
+  if (right) {
+    const { o, d } = aimOf(right);
+    raycaster.set(o, d);
+    raycaster.far = 5;
+    const hit = raycaster.intersectObject(menu.panel.mesh)[0];
+    if (hit) {
+      const { width: w, height: h } = menu.panel.canvas;
+      const x = hit.uv.x * w, y = (1 - hit.uv.y) * h;
+      const items = menuItems();
+      hover = items.findIndex((_, i) => { const r = itemRect(i, items.length, w, h); return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h; });
+    }
+    showLaser(o, d, hit ? hit.distance : 3);
+    if (hover >= 0 && (pressed('rt', right.gamepad.buttons[0]) || pressed('a', right.gamepad.buttons[4]))) menuAction(hover);
+  }
+  if (hover !== menu.hover) { menu.hover = hover; if (hover >= 0) buzzRight(0.2, 20); }
+  menu.panel.refresh(JSON.stringify([menu.hover, menu.page, state.loaded, state.busy, allFiles(), !!state.pick, hiddenStack.length]));
+}
+
+// ------------------------------------------------------------ štart
+const button = document.createElement('button');
+button.textContent = `START AR (${VERSION})`;
+button.style.cssText = 'position:absolute; bottom:20px; left:50%; transform:translateX(-50%);' +
+                       'padding:16px 32px; font-size:20px; border-radius:8px;';
+document.body.appendChild(button);
+let startedAt = -1;
+button.onclick = async () => {
+  const current = renderer.xr.getSession();
+  if (current) { current.end(); return; }
+  const names = chosenFiles();                          // aj žiadny: súbory sa dajú pridať v menu
+  try {
+    const session = await navigator.xr.requestSession('immersive-ar', { requiredFeatures: ['local-floor'] });
+    await renderer.xr.setSession(session);
+    requestRate(session);
+    startedAt = clock.elapsedTime;
+    state.placed = false;
+    world.visible = false;
+    button.textContent = 'STOP AR';
+    session.addEventListener('end', () => { button.textContent = `START AR (${VERSION})`; closeMenu(); });
+    await loadSite(names);
+  } catch (e) {
+    button.textContent = 'AR nejde: ' + e.message;
+  }
+};
+if (!navigator.xr) button.textContent = 'Tento prehliadač nevie WebXR (HTTPS?)';
+
+// ------------------------------------------------------------ slučka
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(time => {
+  countFrame(time);
+  const dt = Math.min(clock.getDelta(), 0.1);
+  if (renderer.xr.isPresenting) {
+    if (!state.placed && !state.box.isEmpty() && clock.elapsedTime - startedAt > START_WAIT && camera.position.lengthSq() > 0) {
+      placeMaketa();
+    }
+    handleInput(dt);
+  }
+  help.refresh(JSON.stringify([state.status, state.loaded.length, state.scale.toFixed(6), state.pick && state.pick.name,
+                               state.pick && state.pick.e, rateText()]));
+  renderer.render(scene, camera);
+});
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// pre testy bez headsetu
+window.twin = { state, world, site, loadSite, placeMaketa, setScaleAtHead, pickAt, clearPick, turnAroundHead,
+                handleInput, hands, help, menu, menuAction, menuItems, addFile, removeFile, fileRoots, localFiles,
+                camera, scene, renderer };
+</script>
+</body>
+</html>

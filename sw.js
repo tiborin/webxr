@@ -2,7 +2,7 @@
 // Keď je internet, vždy sa najprv pýta GitHubu na novú verziu (no-cache = overí, či sa súbor zmenil)
 // a uloženú kópiu obnoví; keď GitHub do TIMEOUT ms neodpovie alebo internet nie je, použije uloženú.
 // Pri pridaní nového súboru ho dopíš do FILES a zvýš číslo v CACHE.
-const CACHE = 'webxr-hry-v2';
+const CACHE = 'webxr-hry-v3';
 const TIMEOUT = 4000;
 const FILES = [
   './', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png',
@@ -11,6 +11,7 @@ const FILES = [
   'kocky/', 'hladanie/', 'portaly/', 'portaly/boss.glb',
   'plumber/', 'plumber/logic.js', 'plumber/levels.js',
   'modely/', 'modely/boss.glb',
+  'digital_twin/',
 ];
 
 const keyOf = url => { const u = new URL(url, self.location); return u.origin + u.pathname; };   // bez ?…
@@ -31,6 +32,7 @@ self.addEventListener('activate', event => {
 self.addEventListener('fetch', event => {
   const req = event.request;
   if (req.method !== 'GET' || new URL(req.url).origin !== self.location.origin) return;
+  if (new URL(req.url).pathname.includes('/pc/')) return;   // modely z počítača (server.py) sa neukladajú
   event.respondWith((async () => {
     const cache = await caches.open(CACHE);
     const key = keyOf(req.url);
