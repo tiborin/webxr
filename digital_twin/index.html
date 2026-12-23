@@ -53,7 +53,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 const V3 = THREE.Vector3;
 
 // ------------------------------------------------------------ nastavenia
-const VERSION = 'v7';
+const VERSION = 'v8';
 const PC_DIR = 'models/', PC_LIST = 'rvm.json';        // server.py v tomto priečinku
 const MAKETA_SIZE = 1.5;           // m – najdlhšia strana makety
 const PLACE_DIST = 0.6;            // m – maketa stojí takto ďaleko pred tebou (+ polovica jej hĺbky)
@@ -67,6 +67,15 @@ const DEAD = 0.2;                  // mŕtva zóna páčky
 const PICK_FAR = 1000;             // m – ako ďaleko siaha „čo to je“
 const LASER_LEN = 4;               // m – lúč, keď nič neukazuje
 const START_WAIT = 0.6;            // s po štarte – počkaj na polohu hlavy
+// slnko (ako v digital_twin_python): Košice, skutočný sever leží v E3D asi na S 45 Z (používateľ)
+const SITE_LAT = 48.72, SITE_LON = 21.26;
+const TRUE_NORTH_BEARING = -45;    // ° – kde je skutočný sever v E3D
+const SUN_START_HOUR = 11;         // slnko po štarte: dnes o tejto hodine
+const SUN_SCRUB = [2, 15];         // hodín / dní za sekundu pri plnej páčke v menu
+const SHADOW_RES = 4096;           // px – mapa tieňov cez celý model, kreslí sa len pri zmene
+const SHADOW_REDRAW = 0.25;        // s – kým sa čas posúva, mapa najviac takto často
+const FLOOR_SHADOW = 0.35;         // tieň modelu na skutočnej podlahe (passthrough), 0–1
+const SUN_LIGHT = [0.7, 2.0];       // so slnkom: svetlo z oblohy (HemisphereLight), slnko pri plnej sile
 
 // ------------------------------------------------------------ renderer, scéna
 const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
@@ -102,9 +111,23 @@ const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerH
 scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
 scene.environmentIntensity = 0.8;
 scene.add(new THREE.HemisphereLight(0xffffff, 0x555566, 1.2));
+const hemi = scene.children[scene.children.length - 1];
 const sun = new THREE.DirectionalLight(0xffffff, 1.6);
 sun.position.set(1.5, 4, 2);
-scene.add(sun);
+scene.add(sun, sun.target);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFShadowMap;
+renderer.shadowMap.autoUpdate = false;          // mapa tieňov sa kreslí len pri zmene (sunState.dirty)
+sun.shadow.mapSize.set(SHADOW_RES, SHADOW_RES);
+sun.shadow.bias = -0.0003;
+// tieň modelu na skutočnej podlahe: priehľadná rovina, ktorá ukazuje len tieň (pod terénom modelu ju skryje hĺbka)
+const floorShadow = new THREE.Mesh(new THREE.PlaneGeometry(400, 400),
+                                   new THREE.ShadowMaterial({ opacity: FLOOR_SHADOW }));
+floorShadow.rotation.x = -Math.PI / 2;
+floorShadow.position.y = -0.003;
+floorShadow.receiveShadow = true;
+floorShadow.visible = false;
+scene.add(floorShadow);
 
 // world (v izbe: poloha, otočenie, mierka) → site (súradnice E3D v metroch)
 const world = new THREE.Group(), site = new THREE.Group();
@@ -113,6 +136,72 @@ world.visible = false;
 scene.add(world);
 const state = { status: 'Vyber súbory a stlač START.', loaded: [], box: new THREE.Box3(), placed: false,
                 pick: null, scale: 1, maketaScale: 1 };
+
+// ------------------------------------------------------------ slnko (NOAA, ako sun.py v digital_twin_python)
+// čas slnka = miestny čas na Slovensku, držaný v poliach UTC objektu Date (bez časového pásma prehliadača)
+function lastSunday(year, month) {                // month 1–12
+  const d = new Date(Date.UTC(year, month, 0));    // posledný deň mesiaca
+  d.setUTCDate(d.getUTCDate() - d.getUTCDay());
+  return d;
+}
+function utcOffset(local) {                       // SELČ od poslednej nedele v marci 02:00 do poslednej v októbri 03:00
+  const y = local.getUTCFullYear();
+  const start = lastSunday(y, 3).getTime() + 2 * 3600e3, end = lastSunday(y, 10).getTime() + 3 * 3600e3;
+  return local.getTime() >= start && local.getTime() < end ? 2 : 1;
+}
+function sunPosition(local) {                     // → [azimut od skutočného severu, výška nad obzorom] v °
+  const utc = new Date(local.getTime() - utcOffset(local) * 3600e3);
+  const hour = utc.getUTCHours() + utc.getUTCMinutes() / 60 + utc.getUTCSeconds() / 3600;
+  const yday = Math.floor((Date.UTC(utc.getUTCFullYear(), utc.getUTCMonth(), utc.getUTCDate()) -
+                           Date.UTC(utc.getUTCFullYear(), 0, 1)) / 864e5);
+  const g = 2 * Math.PI / 365 * (yday + (hour - 12) / 24);
+  const eqtime = 229.18 * (0.000075 + 0.001868 * Math.cos(g) - 0.032077 * Math.sin(g)
+                 - 0.014615 * Math.cos(2 * g) - 0.040849 * Math.sin(2 * g));
+  const decl = 0.006918 - 0.399912 * Math.cos(g) + 0.070257 * Math.sin(g) - 0.006758 * Math.cos(2 * g)
+             + 0.000907 * Math.sin(2 * g) - 0.002697 * Math.cos(3 * g) + 0.00148 * Math.sin(3 * g);
+  const ha = ((hour * 60 + eqtime + 4 * SITE_LON) / 4 - 180) * Math.PI / 180;
+  const phi = SITE_LAT * Math.PI / 180;
+  const el = Math.asin(Math.sin(phi) * Math.sin(decl) + Math.cos(phi) * Math.cos(decl) * Math.cos(ha));
+  const az = Math.atan2(Math.sin(ha), Math.cos(ha) * Math.sin(phi) - Math.tan(decl) * Math.cos(phi)) + Math.PI;
+  return [((az * 180 / Math.PI) % 360 + 360) % 360, el * 180 / Math.PI];
+}
+function sunDirection(az, el) {                   // jednotkový vektor k slnku v E3D (x = V, y = hore, z = −S)
+  const b = (az + TRUE_NORTH_BEARING) * Math.PI / 180, e = el * Math.PI / 180;
+  return new V3(Math.sin(b) * Math.cos(e), Math.sin(e), -Math.cos(b) * Math.cos(e));
+}
+function nowLocal() {                             // teraz, miestny čas Questu (nastavený na Slovensko)
+  const n = new Date();
+  return new Date(Date.UTC(n.getFullYear(), n.getMonth(), n.getDate(), n.getHours(), n.getMinutes()));
+}
+const sunState = { on: true, gloss: true, floor: true, az: 0, el: 0, dirty: true, drawnAt: -1e9, key: '',
+                   s0: null, pending: false, scrub: 0,
+                   time: (() => { const t = nowLocal(); t.setUTCHours(SUN_START_HOUR, 0, 0, 0); return t; })() };
+const two = v => String(v).padStart(2, '0');
+const sunDate = t => `${t.getUTCDate()}. ${t.getUTCMonth() + 1}. ${t.getUTCFullYear()}`;
+const sunClock = t => `${two(t.getUTCHours())}:${two(t.getUTCMinutes())}`;
+// odlesky len na zakrivených plochách (rúry, armatúry, nádoby): zmena normály na meter modelu medzi pixelmi;
+// rovné plochy (podlahy, steny, terén) sú matné, sivé farby sa lesknú menej (ako digital_twin_python)
+const glossUniforms = { twinGloss: { value: 1 }, twinScale: { value: 1 } };
+function addGloss(material) {
+  if (!material || !material.isMeshStandardMaterial || material.userData.gloss) return;
+  material.userData.gloss = true;
+  material.customProgramCacheKey = () => 'twin-gloss';
+  material.onBeforeCompile = shader => {
+    Object.assign(shader.uniforms, glossUniforms);
+    shader.fragmentShader = 'uniform float twinGloss;\nuniform float twinScale;\n' + shader.fragmentShader.replace(
+      '#include <metalnessmap_fragment>', `#include <metalnessmap_fragment>
+      if (twinGloss > 0.5) {
+        vec3 tn = normalize(vNormal);
+        float curv = twinScale * max(length(dFdx(tn)) / max(length(dFdx(vViewPosition)), 1e-6),
+                                     length(dFdy(tn)) / max(length(dFdy(vViewPosition)), 1e-6));
+        float hi = max(diffuseColor.r, max(diffuseColor.g, diffuseColor.b));
+        float sat = hi > 0.0 ? (hi - min(diffuseColor.r, min(diffuseColor.g, diffuseColor.b))) / hi : 0.0;
+        float k = smoothstep(0.15, 0.8, curv) * mix(0.3, 1.0, sat);
+        roughnessFactor = mix(0.9, 0.28, k);
+        metalnessFactor = mix(0.05, 0.5, k);
+      }`);
+  };
+}
 
 // ------------------------------------------------------------ súbory z počítača
 const filesEl = document.getElementById('files'), infoEl = document.getElementById('info');
@@ -190,6 +279,11 @@ async function addFile(name) {
     const gltf = local ? await loader.parseAsync(await local.arrayBuffer(), '')
                        : await loader.loadAsync(PC_DIR + encodeURIComponent(name));
     gltf.scene.userData.file = name;
+    gltf.scene.traverse(o => {
+      if (!o.isMesh) return;
+      o.castShadow = o.receiveShadow = true;
+      for (const m of [].concat(o.material)) addGloss(m);
+    });
     site.add(gltf.scene);
     fileRoots.set(name, gltf.scene);
     state.status = '';
@@ -449,7 +543,11 @@ const help = makePanel(0.19, 0.18, 608, (g, w, h) => {
   let y = 84;
   g.fillStyle = '#ffe08c';
   if (state.status) { fitText(g, state.status, 22, y, w - 44, 26); y += 34; }
-  if (state.loaded.length) { fitText(g, scaleText(), 22, y, w - 44, 26); y += 34; }
+  if (state.loaded.length) {
+    const t = sunState.time;
+    fitText(g, scaleText() + (sunState.on ? ` · slnko ${t.getUTCDate()}. ${t.getUTCMonth() + 1}. ${sunClock(t)}` : ''), 22, y, w - 44, 26);
+    y += 34;
+  }
   if (state.pick) {
     const p = state.pick;
     g.fillStyle = '#9fe3a0';
@@ -480,14 +578,21 @@ function mainItems() {
   const items = [['Pokračovať', 'resume'], ['Súbory', 'files']];
   if (state.pick) items.push(['Skryť vybraný prvok', 'hide']);
   if (hiddenStack.length) items.push(['Vrátiť posledný skrytý', 'unhide'], [`Zobraziť všetko (${hiddenStack.length})`, 'showall']);
-  items.push(['Maketa predo mňa', 'maketa'], ['Skutočná veľkosť', 'real']);
+  items.push(['Maketa predo mňa', 'maketa'], ['Skutočná veľkosť', 'real'], ['Slnko a tiene', 'sun']);
   if (state.pick) items.push(['Zrušiť výber', 'unpick']);
   items.push(['Koniec', 'quit']);
   return items;
 }
 const menu = { open: false, hover: -1, page: 'main' };
+function sunItems() {
+  const t = sunState.time, onOff = v => (v ? 'zapnuté' : 'vypnuté');
+  return [[`Slnko: ${onOff(sunState.on)}`, 'sun_toggle'], [`Dátum: ${sunDate(t)}   ←→`, 'sun_date'],
+          [`Čas: ${sunClock(t)}   ←→`, 'sun_time'], ['Teraz', 'sun_now'], [`Odlesky: ${onOff(sunState.gloss)}`, 'sun_gloss'],
+          [`Tieň na podlahe: ${onOff(sunState.floor)}`, 'sun_floor'], ['Späť', 'back']];
+}
 function menuItems() {
   if (menu.page === 'main') return mainItems();
+  if (menu.page === 'sun') return sunItems();
   return allFiles().map(f => [fileLabel(f), 'file:' + f]).concat([['Späť', 'back']]);
 }
 menu.panel = makePanel(0.5, 0.7, 640, (g, w, h) => {
@@ -496,7 +601,14 @@ menu.panel = makePanel(0.5, 0.7, 640, (g, w, h) => {
   g.fillStyle = '#fff';
   g.font = 'bold 46px sans-serif';
   g.textAlign = 'center';
-  g.fillText(menu.page === 'main' ? 'Menu' : 'Súbory', w / 2, 70);
+  g.fillText({ main: 'Menu', files: 'Súbory', sun: 'Slnko a tiene' }[menu.page], w / 2, 70);
+  if (menu.page === 'sun') {
+    g.font = '26px sans-serif';
+    g.fillStyle = '#cde';
+    g.fillText(sunState.el > 0 ? `slnko ${Math.round(sunState.el)}° nad obzorom` : 'slnko je pod obzorom', w / 2, 104);
+    g.fillText('dátum a čas: ukáž na riadok, pravá páčka ←→', w / 2, h - 24);
+    g.fillStyle = '#fff';
+  }
   const items = menuItems();
   items.forEach(([label, action], i) => {
     const r = itemRect(i, items.length, w, h);
@@ -559,6 +671,11 @@ function menuAction(i) {
   buzzRight(0.5, 40);
   if (action === 'files') { menu.page = 'files'; fetchList().catch(() => {}); }   // nové .rvm v priečinku sa ukážu
   if (action === 'back') menu.page = 'main';
+  if (action === 'sun') menu.page = 'sun';
+  if (action === 'sun_toggle') { sunState.on = !sunState.on; sunState.dirty = true; }
+  if (action === 'sun_now') { sunState.time = nowLocal(); sunState.dirty = true; }
+  if (action === 'sun_gloss') sunState.gloss = !sunState.gloss;
+  if (action === 'sun_floor') sunState.floor = !sunState.floor;
   if (action.startsWith('file:')) {
     const f = action.slice(5);
     if (state.busy) buzzRight(1, 120);                    // ešte sa načítava iný súbor
@@ -706,9 +823,79 @@ function menuInput(right) {
     }
     showLaser(o, d, hit ? hit.distance : 3);
     if (hover >= 0 && (pressed('rt', right.gamepad.buttons[0]) || pressed('a', right.gamepad.buttons[4]))) menuAction(hover);
+    const row = hover >= 0 && menu.page === 'sun' ? menuItems()[hover][1] : '';
+    scrubSun(row === 'sun_date' || row === 'sun_time' ? row : '', dz(right.gamepad.axes[2] || 0));
   }
   if (hover !== menu.hover) { menu.hover = hover; if (hover >= 0) buzzRight(0.2, 20); }
-  menu.panel.refresh(JSON.stringify([menu.hover, menu.page, state.loaded, state.busy, allFiles(), !!state.pick, hiddenStack.length]));
+  menu.panel.refresh(JSON.stringify([menu.hover, menu.page, state.loaded, state.busy, allFiles(), !!state.pick, hiddenStack.length,
+                                    menu.page === 'sun' && [sunItems(), Math.round(sunState.el)]]));
+}
+
+// ------------------------------------------------------------ slnko a tiene za behu
+let scrubDt = 0;
+function scrubSun(row, x) {                       // pravá páčka ←→ na riadku dátumu / času posúva slnko
+  if (!row || !x) { sunState.scrub = 0; return; }
+  const [hours, days] = SUN_SCRUB;
+  sunState.scrub += x * scrubDt;
+  const per = row === 'sun_time' ? hours * 6 : days;          // krokov (10 min / 1 deň) za sekundu
+  const step = Math.trunc(sunState.scrub * per);
+  if (!step) return;
+  sunState.scrub -= step / per;
+  sunState.time = new Date(sunState.time.getTime() + step * (row === 'sun_time' ? 600e3 : 864e5));
+  sunState.dirty = true;
+  buzzRight(0.1, 10);
+}
+// Mapa tieňov sa kreslí len pri zmene slnka, súborov alebo skrytých prvkov. Keď sa model hýbe (chôdza, mierka,
+// nesenie), mapa ostáva: s0 = matica tieňa × poloha modelu v čase kreslenia, každý snímok matrix = s0 × (poloha teraz)⁻¹.
+const _m = new THREE.Matrix4(), _c = new V3(), _q = new THREE.Quaternion();
+function updateSun(now) {
+  [sunState.az, sunState.el] = sunPosition(sunState.time);
+  const key = [sunState.on, state.loaded.join('|'), hiddenStack.length].join(';');
+  if (key !== sunState.key) { sunState.key = key; sunState.dirty = true; }
+  const active = sunState.on && state.placed && !state.box.isEmpty() && sunState.el > -1;
+  glossUniforms.twinGloss.value = active && sunState.gloss ? 1 : 0;
+  glossUniforms.twinScale.value = state.scale;
+  if (!active) {                                  // pôvodné pevné svetlo bez tieňov
+    if (sun.castShadow) sun.castShadow = false;
+    sun.position.set(1.5, 4, 2);
+    sun.target.position.set(0, 0, 0);
+    sun.intensity = 1.6;
+    hemi.intensity = 1.2;
+    floorShadow.visible = false;
+    sunState.s0 = null;
+    return;
+  }
+  const power = Math.min(1, Math.max(0, (sunState.el + 1) / 7));
+  sun.intensity = SUN_LIGHT[1] * power;
+  hemi.intensity = SUN_LIGHT[0];
+  if (!sun.castShadow) { sun.castShadow = true; sunState.dirty = true; }
+  floorShadow.visible = sunState.floor;
+  site.updateMatrixWorld(true);
+  const dir = sunDirection(sunState.az, sunState.el).applyQuaternion(world.getWorldQuaternion(_q));
+  const center = state.box.getCenter(_c).applyMatrix4(site.matrixWorld);
+  const radius = Math.max(state.box.getSize(new V3()).length() / 2 * state.scale, 1e-3);
+  sun.target.position.copy(center);
+  sun.position.copy(center).addScaledVector(dir, radius * 2);
+  sun.shadow.normalBias = 1.5 * 2 * radius / SHADOW_RES;
+  if (sunState.dirty && now - sunState.drawnAt >= SHADOW_REDRAW) {
+    const cam = sun.shadow.camera;
+    cam.left = cam.bottom = -radius;
+    cam.right = cam.top = radius;
+    cam.near = radius * 0.5;
+    cam.far = radius * 3.5;
+    cam.updateProjectionMatrix();
+    renderer.shadowMap.needsUpdate = true;        // three.js ju nakreslí pri najbližšom render()
+    sunState.pending = true;
+    sunState.dirty = false;
+    sunState.drawnAt = now;
+  } else if (sunState.s0) {
+    sun.shadow.matrix.multiplyMatrices(sunState.s0, _m.copy(site.matrixWorld).invert());
+  }
+}
+function afterRender() {                          // mapa práve nakreslená: zapamätaj si ju v súradniciach modelu
+  if (!sunState.pending) return;
+  sunState.pending = false;
+  sunState.s0 = sun.shadow.matrix.clone().multiply(site.matrixWorld);
 }
 
 // ------------------------------------------------------------ štart
@@ -743,15 +930,18 @@ const clock = new THREE.Clock();
 renderer.setAnimationLoop(time => {
   countFrame(time);
   const dt = Math.min(clock.getDelta(), 0.1);
+  scrubDt = dt;
   if (renderer.xr.isPresenting) {
     if (!state.placed && !state.box.isEmpty() && clock.elapsedTime - startedAt > START_WAIT && camera.position.lengthSq() > 0) {
       placeMaketa();
     }
     handleInput(dt);
   }
+  updateSun(clock.elapsedTime);
   help.refresh(JSON.stringify([state.status, state.loaded.length, state.scale.toFixed(6), state.pick && state.pick.name,
-                               state.pick && state.pick.e, rateText()]));
+                               state.pick && state.pick.e, rateText(), sunState.on && sunDate(sunState.time) + sunClock(sunState.time)]));
   renderer.render(scene, camera);
+  afterRender();
 });
 
 window.addEventListener('resize', () => {
@@ -763,7 +953,7 @@ window.addEventListener('resize', () => {
 // pre testy bez headsetu
 window.twin = { state, world, site, loadSite, placeMaketa, setScaleAtHead, pickAt, clearPick, turnAroundHead,
                 handleInput, hands, help, menu, menuAction, menuItems, addFile, removeFile, fileRoots, localFiles,
-                camera, scene, renderer };
+                camera, scene, renderer, sun, sunState, sunPosition, sunDirection, updateSun, floorShadow };
 </script>
 </body>
 </html>
