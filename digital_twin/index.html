@@ -53,7 +53,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 const V3 = THREE.Vector3;
 
 // ------------------------------------------------------------ nastavenia
-const VERSION = 'v9';
+const VERSION = 'v10';
 const PC_DIR = 'models/', PC_LIST = 'rvm.json';        // server.py v tomto priečinku
 const MAKETA_SIZE = 1.5;           // m – najdlhšia strana makety
 const PLACE_DIST = 0.6;            // m – maketa stojí takto ďaleko pred tebou (+ polovica jej hĺbky)
@@ -65,6 +65,10 @@ const ZOOM_SPEED = 1.5;            // zväčšenie e^(1,5) za sekundu pri plnej 
 const ZOOM_MIN_FACTOR = 0.25;      // najmenšia mierka = štvrtina makety
 const DEAD = 0.2;                  // mŕtva zóna páčky
 const PICK_FAR = 1000;             // m – ako ďaleko siaha „čo to je“
+// bloky (ako digital_twin_python): spojená sieť materiálu sa rozdelí podľa miesta, kreslí sa len to, čo je v zornom poli
+const CHUNK_CELL = 12;             // m – prvky sa zoraďujú po kockách tejto veľkosti
+const CHUNK_MIN = 8000;            // trojuholníkov – menší blok sa ešte pridá k susednej kocke (menej kreslení)
+const CHUNK_MAX = 60000;           // trojuholníkov – najväčší blok
 const LASER_LEN = 4;               // m – lúč, keď nič neukazuje
 const START_WAIT = 0.6;            // s po štarte – počkaj na polohu hlavy
 // slnko (ako v digital_twin_python): Košice, skutočný sever leží v E3D asi na S 45 Z (používateľ)
@@ -283,6 +287,77 @@ function updateBox() {                     // obal všetkých súborov v súradn
   const names = [...fileRoots.keys()];
   state.loaded = allFiles().filter(f => fileRoots.has(f)).concat(names.filter(f => !allFiles().includes(f)));
 }
+// Spojená sieť materiálu (merge.py) sa rozreže na bloky podľa miesta: kúsky prvkov (twinRanges, veľké rozrezané na
+// CHUNK_MAX) zoradené podľa kocky CHUNK_CELL, susedné spojené do blokov. Bloky zdieľajú vrcholy pôvodnej siete (na GPU
+// raz), každý má vlastný index, obal a twinRanges, takže výber, zvýraznenie a skrývanie fungujú bez zmeny.
+// three.js potom nekreslí bloky mimo zorného poľa (ani do tieňa mimo jeho výrezu) a bližšie kreslí skôr.
+function chunkMesh(mesh) {
+  const r = mesh.userData.twinRanges, geo = mesh.geometry, posAttr = geo.attributes.position;
+  if (!r || !geo.index || posAttr.isInterleavedBufferAttribute || geo.groups.length) return null;
+  const idx = geo.index.array, pos = posAttr.array;
+  const P = [];                                    // kúsky: [prvý, počet, prvok, kx, ky, kz, lo3, hi3]
+  for (let k = 0; k < r.length; k += 3) {
+    for (let f = r[k], end = r[k] + r[k + 1]; f < end; f += CHUNK_MAX) {
+      const n = Math.min(CHUNK_MAX, end - f);
+      const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+      for (let t = f * 3, e = (f + n) * 3; t < e; t++) {
+        const v = idx[t] * 3;
+        for (let a = 0; a < 3; a++) { const x = pos[v + a]; if (x < lo[a]) lo[a] = x; if (x > hi[a]) hi[a] = x; }
+      }
+      const c = lo.map((x, a) => Math.floor((x + hi[a]) / 2 / CHUNK_CELL));
+      P.push([f, n, r[k + 2], c[0], c[1], c[2], lo, hi]);
+    }
+  }
+  P.sort((a, b) => a[3] - b[3] || a[5] - b[5] || a[4] - b[4] || a[2] - b[2]);
+  const chunks = [];
+  let cur = null;
+  for (const p of P) {
+    const cell = p[3] + ',' + p[4] + ',' + p[5];
+    if (!cur || cur.size + p[1] > CHUNK_MAX || (cell !== cur.cell && cur.size >= CHUNK_MIN)) {
+      cur = { cell, size: 0, pieces: [] };
+      chunks.push(cur);
+    }
+    cur.cell = cell;
+    cur.size += p[1];
+    cur.pieces.push(p);
+  }
+  if (chunks.length < 2) return null;
+  return chunks.map(ch => {
+    const index = new idx.constructor(ch.size * 3), ranges = [], box = new THREE.Box3();
+    let at = 0;
+    for (const [f, n, elem, , , , lo, hi] of ch.pieces) {
+      index.set(idx.subarray(f * 3, (f + n) * 3), at * 3);
+      ranges.push(at, n, elem);
+      box.expandByPoint(new V3(...lo)).expandByPoint(new V3(...hi));
+      at += n;
+    }
+    const g = new THREE.BufferGeometry();
+    for (const [name, attr] of Object.entries(geo.attributes)) g.setAttribute(name, attr);   // zdieľané vrcholy
+    g.setIndex(new THREE.BufferAttribute(index, 1));
+    g.boundingBox = box;                           // z indexovaných vrcholov (compute* by bral všetky vrcholy siete)
+    g.boundingSphere = box.getBoundingSphere(new THREE.Sphere());
+    const m = new THREE.Mesh(g, mesh.material);
+    m.name = mesh.name;
+    m.position.copy(mesh.position); m.quaternion.copy(mesh.quaternion); m.scale.copy(mesh.scale);
+    m.userData = { ...mesh.userData, twinRanges: ranges };
+    return m;
+  });
+}
+function chunkFile(root) {
+  const merged = [];
+  root.traverse(o => { if (o.isMesh && o.userData.twinRanges) merged.push(o); });
+  let before = 0, after = 0;
+  for (const mesh of merged) {
+    const parts = chunkMesh(mesh);
+    before++;
+    if (!parts) { after++; continue; }
+    const parent = mesh.parent;
+    parent.remove(mesh);
+    parent.add(...parts);
+    after += parts.length;
+  }
+  root.userData.chunks = [before, after];
+}
 async function addFile(name) {
   if (fileRoots.has(name) || state.busy) return;
   state.busy = name;
@@ -292,6 +367,7 @@ async function addFile(name) {
     const gltf = local ? await loader.parseAsync(await local.arrayBuffer(), '')
                        : await loader.loadAsync(PC_DIR + encodeURIComponent(name));
     gltf.scene.userData.file = name;
+    chunkFile(gltf.scene);
     gltf.scene.traverse(o => {
       if (!o.isMesh) return;
       o.castShadow = o.receiveShadow = true;
@@ -966,7 +1042,7 @@ window.addEventListener('resize', () => {
 // pre testy bez headsetu
 window.twin = { state, world, site, loadSite, placeMaketa, setScaleAtHead, pickAt, clearPick, turnAroundHead,
                 handleInput, hands, help, menu, menuAction, menuItems, addFile, removeFile, fileRoots, localFiles,
-                camera, scene, renderer, sun, sunState, sunPosition, sunDirection, updateSun, floorShadow };
+                camera, scene, renderer, chunkMesh, sun, sunState, sunPosition, sunDirection, updateSun, floorShadow };
 </script>
 </body>
 </html>
